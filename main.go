@@ -9,12 +9,16 @@
 // This makes a deploy feel immediate instead of waiting for Argo's next
 // reconciliation.
 //
-// k8sbot handles no commands yet, so a Channel it listens on declares none.
 // Its reaction (force-sync) is its own; the event only says the desired state
 // for a (space, target) changed.
 //
+// k8sbot also handles one command, gitops.sync: the same sync, on demand, for
+// a named Application or for a Space. A Channel that declares the command
+// delivers its runs; one that does not delivers events only.
+//
 // With --print-subscriptions it prints the Subscriptions its Channel should
-// have, for `cub channel create ... --subscriptions -`.
+// have, for `cub channel create ... --subscriptions -`, and with
+// --print-commands the commands, for `--commands -`.
 //
 // `k8sbot docgen env` prints k8sbot's environment variables as a JSON Schema.
 package main
@@ -44,9 +48,15 @@ func main() {
 	}
 
 	printSubscriptions := flag.Bool("print-subscriptions", false, "print the Channel subscriptions k8sbot expects and exit")
+	printCommands := flag.Bool("print-commands", false, "print the commands k8sbot handles, as JSON for cub channel create or update --commands, and exit")
 	flag.Parse()
 	if *printSubscriptions {
 		encoded, _ := json.MarshalIndent(subscriptions(), "", "  ")
+		fmt.Println(string(encoded))
+		return
+	}
+	if *printCommands {
+		encoded, _ := json.MarshalIndent(commands(), "", "  ")
 		fmt.Println(string(encoded))
 		return
 	}
@@ -69,8 +79,6 @@ func main() {
 		log.Fatalf("[FATAL] %v", err)
 	}
 
-	// Concurrency one: k8sbot runs no commands, and events are handled in
-	// delivery order on the poll goroutine regardless.
 	// Set up the counters before anything that counts starts. Disabled, they
 	// stay no-ops and no port is opened.
 	var metricsHandler http.Handler
@@ -80,7 +88,12 @@ func main() {
 		log.Printf("[INFO] metrics disabled (METRICS_ENABLED=false)")
 	}
 
+	// Concurrency one: a gitops.sync run is a patch or two, and events are
+	// handled in delivery order on the poll goroutine regardless. The handler
+	// is registered whether or not the Channel declares the command; undeclared,
+	// the listener says so at start and no run arrives.
 	listener := channel.NewListener(hub, cubapi.ParseRef(cfg.Channel), channel.Options{Concurrency: 1}).
+		Handle(commandSync, makeSyncHandler(syncer, cfg)).
 		OnEvent(makeEventHandler(syncer, cfg))
 
 	g, gctx := errgroup.WithContext(ctx)

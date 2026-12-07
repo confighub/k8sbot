@@ -95,10 +95,15 @@ func eventWhere(event *goclientnew.EventLog) string {
 // so it must not be used as the app name.) An event that resolves to nothing is
 // left unhandled.
 func resolveAppNames(ctx context.Context, syncer Syncer, cfg config, event *goclientnew.EventLog) []string {
+	return appNamesForSlug(ctx, syncer, cfg, eventSpaceSlug(event))
+}
+
+// appNamesForSlug is resolveAppNames for a Space slug, wherever it came from:
+// an event's payload or a gitops.sync run's space option.
+func appNamesForSlug(ctx context.Context, syncer Syncer, cfg config, slug string) []string {
 	if cfg.ArgoApp != "" {
 		return []string{cfg.ArgoApp}
 	}
-	slug := eventSpaceSlug(event)
 	if slug == "" {
 		return nil
 	}
