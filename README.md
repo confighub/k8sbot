@@ -23,6 +23,30 @@ Resolving the Application. When `ARGO_APP` is set, it is the single Application 
 
 Correctness belongs to Argo CD: it reconciles from its source regardless, so a missed or failed sync only loses immediacy, not correctness.
 
+### Syncing on demand
+
+k8sbot also handles one command, `gitops.sync`, which requests the same sync without waiting for a Release to be published. The command has the same name whichever controller k8sbot drives. A run names what to sync with one of two options:
+
+- `name`: one Argo CD Application by name, or one Flux OCIRepository or Sveltos Profile as `<namespace>/<name>` (a ClusterProfile by name alone).
+- `space`: a Space slug. Everything that deploys from that Space is synced, resolved as for a `release.published` event.
+
+With neither option, the run syncs `ARGO_APP` when that is set and is rejected otherwise; with both, it is rejected.
+
+```sh
+cub command run gitops.sync name=my-app --channel my-cluster/k8sbot
+cub command run gitops.sync space=my-app-prod --channel my-cluster/k8sbot
+```
+
+The run completes when the sync is requested, with the controller and the names synced as its result (`{"Controller": "argocd", "Synced": ["my-app"]}`). It fails, with the controller's error, when a named object does not exist or a sync cannot be requested, and when nothing deploys from the Space. What the sync then does shows as the Release's live status. Running the command takes `Use` on the Channel.
+
+ConfigHub delivers runs only on a Channel that declares the command. `k8sbot --print-commands` prints the declaration; a Channel created without it gets events only, and k8sbot says so in its log at start:
+
+```sh
+k8sbot --print-commands | cub channel update --patch my-cluster/k8sbot --commands -
+```
+
+Declare the command only on a Channel whose k8sbot handles it: v0.2.13 and earlier refuse to start on a Channel that declares a command they do not handle. `--channel` can be left out when one Channel in the organization, or in `--space`, declares the command.
+
 ### Live-status reporting
 
 Alongside reacting to events, k8sbot reports the other direction: it watches Argo CD Applications and writes their live state back into ConfigHub, where the UI surfaces it. This is best-effort feedback — a dropped or delayed report costs only freshness, never correctness.
@@ -43,7 +67,7 @@ Collecting needs Kubernetes discovery and `list` on CustomResourceDefinitions, S
 
 k8sbot records its counters with OpenTelemetry and serves them in the Prometheus text format at `/metrics` on `METRICS_ADDR` (`:9090` by default), through the OpenTelemetry Prometheus exporter. Each is labeled with `controller` (the OpenTelemetry instrument name is in parentheses):
 
-- `k8sbot_syncs_total` (`k8sbot.syncs`) — sync requests to the GitOps controller, one per Application, profile or OCIRepository an event resolved to, by `result`: `success` or `failure`.
+- `k8sbot_syncs_total` (`k8sbot.syncs`) — sync requests to the GitOps controller, one per Application, profile or OCIRepository an event or a `gitops.sync` run resolved to, by `result`: `success` or `failure`.
 - `k8sbot_events_unresolved_total` (`k8sbot.events.unresolved`) — `release.published` events that resolved to no Application, profile or OCIRepository, so nothing was synced. A steady rise usually means a sync target is misnamed or its OCI URL names a different Space.
 - `k8sbot_status_reports_total` (`k8sbot.status_reports`) — live-status passes over one watched object, by `result`: `success` when the object's Release was found (whether or not anything was written, since an unchanged object writes nothing), `skipped` when there was nothing to record on (the object is gone, or names no Space or Release k8sbot can see), and `failure` when the pass will be retried.
 
@@ -133,6 +157,9 @@ cub target update target --space my-cluster \
 #    release events, and let the service account claim it.
 k8sbot --print-subscriptions | cub channel create k8sbot --space my-cluster \
   --subscriptions - --permission Claim:serviceaccount:k8sbot-my-cluster
+
+# 4. Optional: declare the gitops.sync command on the Channel, to sync on demand.
+k8sbot --print-commands | cub channel update --patch my-cluster/k8sbot --commands -
 ```
 
 A Channel created this way subscribes to deploys on every Space and Target. To react only to one cluster's deploys, scope the subscription to its Target with `cub channel update k8sbot --space my-cluster --subscriptions -`, giving the same JSON with a `TargetID`.

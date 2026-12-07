@@ -15,6 +15,7 @@ go test ./...
 go test -run TestResolveAppNames .          # single test in the root package
 go test -run TestRepoURLs ./flux            # single test in a backend package
 go run . --print-subscriptions               # Channel subscriptions JSON
+go run . --print-commands                    # Channel commands JSON
 go run . docgen env                          # env vars as JSON Schema
 docker build -t ghcr.io/confighub/k8sbot:dev .
 ```
@@ -28,7 +29,7 @@ Scripts (run from repo root):
 ## Architecture
 
 `main.go` runs four things under one errgroup sharing one `cubapi.Client` (authenticated by signing an assertion with the private JWK):
-1. **Channel listener** (`events.go`) → `makeEventHandler` resolves an event's Space slug to controller object names and calls `Syncer.Sync` on each. Resolution: `ARGO_APP` if set (Argo only), otherwise every object whose OCI source URL ends in `/space/<slug>` (from `Syncer.RepoURLs`) plus the object named `<slug>`.
+1. **Channel listener** (`events.go`) → `makeEventHandler` resolves an event's Space slug to controller object names and calls `Syncer.Sync` on each. Resolution: `ARGO_APP` if set (Argo only), otherwise every object whose OCI source URL ends in `/space/<slug>` (from `Syncer.RepoURLs`) plus the object named `<slug>`. The same listener handles the `gitops.sync` command (`commands.go`): `syncOnDemand` syncs one named object, or a Space's objects through the same resolution. The handler is always registered; runs arrive only on a Channel that declares the command (`--print-commands`), which k8sbot never writes itself, since its service account holds only Claim.
 2. **Live-status reporter** (`reporter*.go`) — best-effort; failure to build it only warns.
 3. **Cluster facts** (`facts.go`) — once at startup, best-effort.
 4. **Metrics server** (`metrics.go`) — best-effort. Counters are OpenTelemetry instruments in the package-level `meters` (an atomic pointer, no-op until `setupMetrics` installs real ones), served at `/metrics` through the OTel Prometheus exporter on a private registry. The README's metric names and labels are what dashboards depend on; `TestPrometheusExposition` pins them. Every series is created at zero, and `target_info` is off so undeclared `OTEL_*` variables can't reach the output.
