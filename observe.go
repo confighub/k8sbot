@@ -744,9 +744,9 @@ func (h hubObserver) ruleUnits(ctx context.Context, targetID uuid.UUID, rule obs
 	// TargetID is the Target a Unit is released to, so this is the Units k8sbot
 	// can view by its grants on the Target, and no others it may happen to see.
 	where := cubapi.NewWhere(fmt.Sprintf("TargetID = '%s'", targetID))
-	if rule.Where != "" {
-		where = where.And("(" + rule.Where + ")")
-	}
+	// ConfigHub's filters are clauses joined by AND, with no parentheses and no
+	// OR, so the rule's where is appended as it is.
+	where = where.And(rule.Where)
 	resourceType := rule.APIVersion + "/" + rule.Kind
 	listed, err := cubapi.ListUnits(ctx, h.client, where, cubapi.ListOpts{Include: "SpaceID"},
 		func(params *goclientnew.ListAllUnitsParams) { params.ResourceType = &resourceType })
