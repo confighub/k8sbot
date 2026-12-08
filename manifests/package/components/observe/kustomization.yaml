@@ -1,0 +1,45 @@
+# Copyright (C) ConfigHub, Inc.
+# SPDX-License-Identifier: MIT
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - clusterrole.yaml
+# observe.yaml stays a YAML file of its own. The annotation has the upload make
+# it an AppConfig/YAML Unit that ConfigHub renders into this ConfigMap.
+configMapGenerator:
+  - name: k8sbot-observe
+    namespace: confighubplaceholder
+    files:
+      - observe.yaml
+    options:
+      # A stable name: the ConfigMap is updated in place. Uploaded to ConfigHub,
+      # the pod template gets a hash of it, so a change to the file starts a new
+      # pod. Applied as plain manifests, the kubelet refreshes the mounted file
+      # and k8sbot reads it again every minute.
+      disableNameSuffixHash: true
+      annotations:
+        confighub.com/toolchain: AppConfig/YAML
+patches:
+  - target:
+      kind: Deployment
+      name: k8sbot
+    patch: |-
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: OBSERVE_CONFIG_FILE
+          value: /etc/k8sbot/observe.yaml
+      # The whole directory, not a subPath: a subPath mount is never refreshed
+      # when the ConfigMap changes in place.
+      - op: add
+        path: /spec/template/spec/containers/0/volumeMounts
+        value:
+          - name: observe
+            mountPath: /etc/k8sbot
+            readOnly: true
+      - op: add
+        path: /spec/template/spec/volumes
+        value:
+          - name: observe
+            configMap:
+              name: k8sbot-observe

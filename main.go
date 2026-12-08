@@ -97,7 +97,7 @@ func main() {
 	// The observer, when there is one, is told of every event after it is
 	// handled: a published Release may have changed which resources exist.
 	var observe *observer
-	if cfg.ObservedSpace != "" {
+	if cfg.ObserveFile != "" {
 		// Like live-status reporting, it needs Kubernetes access and is skipped
 		// with a warning without it.
 		if observe, err = newObserver(cfg, hub); err != nil {
@@ -153,7 +153,7 @@ func main() {
 
 	// Copy the fields Units ask to have observed into the observed Space.
 	if observe != nil {
-		log.Printf("[INFO] k8sbot: observing enabled, writing to space %s", cfg.ObservedSpace)
+		log.Printf("[INFO] k8sbot: observing enabled, reading %s", cfg.ObserveFile)
 		g.Go(func() error { return observe.Run(gctx) })
 	}
 

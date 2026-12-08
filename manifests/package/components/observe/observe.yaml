@@ -1,0 +1,32 @@
+# k8sbot's observe file: which fields of which resource types it copies from
+# the cluster into ConfigHub Units, and where it writes them. "Observing
+# resources" in the k8sbot README describes it.
+#
+# Uploaded to ConfigHub, this file is the AppConfig/YAML Unit k8sbot-observe,
+# which ConfigHub renders into the k8sbot-observe ConfigMap that the Deployment
+# mounts. Edit the Unit and publish the Space, together with the
+# k8sbot-observe ClusterRole, which has to grant each type listed here.
+configHub:
+  configName: observe.yaml
+  configSchema: k8sbot.confighub.com/observe
+
+# Space (slug) the observed Units are written to. k8sbot's service account
+# needs View, ViewChildren, CreateChildren and EditChildren on it. Nothing is
+# observed until this is set and a rule is listed.
+space: ""
+
+# One rule per resource type. A rule covers every resource of the type that a
+# Unit released to k8sbot's Target declares; where, a ConfigHub filter on
+# Units, narrows it.
+observe: []
+#  - apiVersion: cert-manager.io/v1
+#    kind: Certificate
+#    paths:
+#      - status.notAfter
+#      - status.conditions
+#  - apiVersion: apps/v1
+#    kind: Deployment
+#    paths:
+#      - status.readyReplicas
+#      - status.conditions
+#    where: Labels.Tier = 'edge'

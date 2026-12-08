@@ -58,8 +58,8 @@ env_list() {
 }
 
 # expect_render <case> <controller> <installer setup args...>: the render
-# succeeds, selects exactly that controller's component, and configures k8sbot
-# for it.
+# succeeds, selects exactly that controller's component (or the components
+# WANT_COMPONENTS lists), and configures k8sbot for it.
 expect_render() {
   local name=$1 controller=$2
   shift 2
@@ -71,7 +71,8 @@ expect_render() {
   local out="${work}/${name}/out"
   local components
   components="$(yq -r '.spec.components | join(",")' "${out}/record/selection.yaml")"
-  [ "$components" = "$controller" ] || fail "${name}: selected ${components}, want ${controller}"
+  local want="${WANT_COMPONENTS:-$controller}"
+  [ "$components" = "$want" ] || fail "${name}: selected ${components}, want ${want}"
   local got
   got="$(env_of "$name" GITOPS_CONTROLLER)"
   [ "$got" = "$controller" ] || fail "${name}: GITOPS_CONTROLLER=${got}, want ${controller}"
@@ -100,7 +101,8 @@ connected=(--input channel=test/k8sbot --input target=test/target --input config
 expect_render base argocd
 expect_render default argocd --components default "${connected[@]}"
 expect_render minimal argocd --components minimal "${connected[@]}"
-expect_render all argocd --components all "${connected[@]}"
+WANT_COMPONENTS=argocd,observe expect_render all argocd --components all "${connected[@]}"
+WANT_COMPONENTS=argocd,observe expect_render observe argocd --select observe "${connected[@]}"
 expect_render flux flux --select flux "${connected[@]}"
 expect_render sveltos sveltos --select sveltos "${connected[@]}"
 
@@ -126,6 +128,18 @@ for case in base:k8sbot.yaml flux-base:flux/k8sbot.yaml sveltos-base:sveltos/k8s
     fail "${case%%:*}: the environment differs from manifests/${case#*:}"
   fi
 done
+# The observe component mounts the observe file where OBSERVE_CONFIG_FILE says,
+# as a ConfigMap ConfigHub takes for an AppConfig/YAML Unit, and without it
+# k8sbot has neither.
+obs="${work}/observe/out/manifests"
+[ "$(env_of observe OBSERVE_CONFIG_FILE)" = /etc/k8sbot/observe.yaml ] || fail "observe: OBSERVE_CONFIG_FILE is $(env_of observe OBSERVE_CONFIG_FILE)"
+[ "$(yq -r '.spec.template.spec.volumes[0].configMap.name' "${obs}/deployment-k8sbot-k8sbot.yaml")" = k8sbot-observe ] || fail "observe: the Deployment does not mount the k8sbot-observe ConfigMap"
+[ "$(yq -r '.spec.template.spec.containers[0].volumeMounts[0].mountPath' "${obs}/deployment-k8sbot-k8sbot.yaml")" = /etc/k8sbot ] || fail "observe: the observe file is not mounted at /etc/k8sbot"
+[ "$(yq -r '.metadata.annotations."confighub.com/toolchain"' "${obs}/configmap-k8sbot-k8sbot-observe.yaml")" = AppConfig/YAML ] || fail "observe: the ConfigMap is not marked as an AppConfig/YAML Unit"
+[ "$(yq -r '.subjects[0].namespace' "${obs}/clusterrolebinding-k8sbot-observe.yaml")" = k8sbot ] || fail "observe: the ClusterRoleBinding does not name k8sbot's ServiceAccount in the install namespace"
+[ -z "$(env_of base OBSERVE_CONFIG_FILE)" ] || fail "base: OBSERVE_CONFIG_FILE is set without the observe component"
+[ ! -e "${work}/base/out/manifests/configmap-k8sbot-k8sbot-observe.yaml" ] || fail "base: rendered the observe ConfigMap without the observe component"
+
 # Metrics are on unless the metrics input turns them off.
 [ "$(env_of base METRICS_ENABLED)" = true ] || fail "base: METRICS_ENABLED is $(env_of base METRICS_ENABLED), want true"
 expect_render no-metrics argocd --input metrics=false

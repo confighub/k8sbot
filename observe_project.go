@@ -35,8 +35,10 @@ type observeRule struct {
 	Where string `json:"where,omitempty"`
 }
 
-// observeSpec is the data of an observe Unit, an AppConfig/YAML Unit:
+// observeSpec is the observe file, which in ConfigHub is an AppConfig/YAML
+// Unit rendered into the ConfigMap k8sbot mounts:
 //
+//	space: my-cluster-observed
 //	observe:
 //	  - apiVersion: platform.example.com/v1alpha1
 //	    kind: XCluster
@@ -45,17 +47,24 @@ type observeRule struct {
 //	      - status.conditions
 //	    where: Labels.Tier = 'edge'    # optional
 type observeSpec struct {
+	// Space is the slug of the Space observed Units are written to.
+	Space   string        `json:"space"`
 	Observe []observeRule `json:"observe"`
+	// ConfigHub is the header ConfigHub reads to render the Unit as a file. It
+	// is not in the rendered file, and is accepted for a file written from the
+	// Unit's own data.
+	ConfigHub map[string]any `json:"configHub,omitempty"`
 }
 
-// parseObserveSpec reads an observe Unit's data. A rule that could not be
-// followed is refused with the reason, so that the Unit's author hears of it in
-// k8sbot's log rather than seeing nothing copied.
+// parseObserveSpec reads the observe file. A rule that could not be followed is
+// refused with the reason, so that its author hears of it in k8sbot's log
+// rather than seeing nothing copied.
 func parseObserveSpec(data []byte) (observeSpec, error) {
 	var spec observeSpec
 	if err := yaml.UnmarshalStrict(data, &spec); err != nil {
 		return observeSpec{}, err
 	}
+	spec.Space = strings.TrimSpace(spec.Space)
 	seen := map[string]bool{}
 	for i, rule := range spec.Observe {
 		// One rule per type: which paths a resource gets must not depend on

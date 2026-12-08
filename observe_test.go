@@ -6,6 +6,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -34,9 +36,20 @@ type fakeObserveHub struct {
 	data   map[uuid.UUID][]byte
 	writes []string // slugs, in the order written
 	fail   error
-	// targetObserve is the Target's observe annotation; the Target is in the
-	// Space "cluster", and every Unit outside it and "observed" is released to it.
-	targetObserve string
+	// file is the observe file the observer under test reads. Every Unit
+	// outside the Space "observed" is released to the Target.
+	file string
+}
+
+// setFile writes the observe file: the Space "observed" and the given rules.
+func (h *fakeObserveHub) setFile(t *testing.T, rules string) {
+	t.Helper()
+	if h.file == "" {
+		h.file = filepath.Join(t.TempDir(), "observe.yaml")
+	}
+	if err := os.WriteFile(h.file, []byte("space: observed\n"+rules), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func newFakeObserveHub() *fakeObserveHub {
@@ -71,13 +84,13 @@ func (h *fakeObserveHub) put(space, slug, data string, annotations map[string]st
 	return unit
 }
 
-func (h *fakeObserveHub) target(context.Context) (observedTarget, error) {
+func (h *fakeObserveHub) targetID(context.Context) (uuid.UUID, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.fail != nil {
-		return observedTarget{}, h.fail
+		return uuid.Nil, h.fail
 	}
-	return observedTarget{ID: fakeTargetID, SpaceID: h.space("cluster"), Name: "cluster/target", ObserveUnit: h.targetObserve}, nil
+	return fakeTargetID, nil
 }
 
 var fakeTargetID = uuid.New()
@@ -92,7 +105,7 @@ func (h *fakeObserveHub) ruleUnits(_ context.Context, targetID uuid.UUID, rule o
 	}
 	var units []goclientnew.Unit
 	for _, unit := range h.units {
-		if unit.SpaceID == h.spaces["cluster"] || unit.SpaceID == h.spaces["observed"] {
+		if unit.SpaceID == h.spaces["observed"] {
 			continue
 		}
 		if !strings.Contains(string(h.data[unit.UnitID]), "kind: "+rule.Kind+"\n") {
@@ -218,7 +231,7 @@ func newTestObserver(t *testing.T, hub *fakeObserveHub, objects ...runtime.Objec
 		map[schema.GroupVersionResource]string{xclusterGVR: "XClusterList"}, objects...)
 	mapper := meta.NewDefaultRESTMapper(nil)
 	mapper.AddSpecific(xclusterGVK, xclusterGVR, xclusterGVR.GroupVersion().WithResource("xcluster"), meta.RESTScopeRoot)
-	o := buildObserver(hub, dyn, mapper, "observed")
+	o := buildObserver(hub, dyn, mapper, hub.file)
 	o.settle, o.minInterval = 10*time.Millisecond, 0
 	return o, dyn
 }
@@ -236,42 +249,51 @@ func waitFor(t *testing.T, what string, condition func() bool) {
 
 func TestObservePlan(t *testing.T) {
 	hub := newFakeObserveHub()
-	hub.put("cluster", "observe", observeUnitData, nil)
 	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 	other := hub.put("prod", "cluster", strings.Replace(clusterUnitData, "team-a", "team-b", 1), map[string]string{"opt-in": ""})
-	o, _ := newTestObserver(t, hub)
 
-	// A Target that names no observe Unit, then one that names a missing one.
-	for _, name := range []string{"", "no-such-unit"} {
-		hub.targetObserve = name
-		if targets, err := o.plan(context.Background()); err != nil || len(targets) != 0 {
-			t.Fatalf("observe unit %q: targets = %v, err = %v; want none", name, targets, err)
-		}
+	// A file with no rule observes nothing; a file that is not there, or not
+	// understood, is an error, which keeps the watches there are.
+	hub.setFile(t, "")
+	o, _ := newTestObserver(t, hub)
+	if targets, _, err := o.plan(context.Background()); err != nil || len(targets) != 0 {
+		t.Fatalf("no rule: targets = %v, err = %v; want none", targets, err)
+	}
+	hub.setFile(t, "observe: {}\n")
+	if _, _, err := o.plan(context.Background()); err == nil {
+		t.Fatal("a malformed file was accepted")
+	}
+	missing := buildObserver(hub, nil, nil, filepath.Join(t.TempDir(), "absent.yaml"))
+	if _, _, err := missing.plan(context.Background()); err == nil {
+		t.Fatal("a missing file was accepted")
 	}
 
 	// Every Unit released to the Target that holds the type.
-	hub.targetObserve = "observe"
-	targets, err := o.plan(context.Background())
+	hub.setFile(t, observeUnitData)
+	targets, space, err := o.plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if space != "observed" {
+		t.Errorf("space = %q", space)
 	}
 	if len(targets) != 2 || targets[0].UnitID != cluster.UnitID || targets[1].UnitID != other.UnitID {
 		t.Fatalf("targets = %v, want the XCluster of dev/cluster and of prod/cluster", targets)
 	}
 
 	// A where narrows the rule to the Units it matches.
-	hub.put("cluster", "observe", observeUnitData+"    where: Annotations ? 'opt-in'\n", nil)
-	if targets, err = o.plan(context.Background()); err != nil || len(targets) != 1 || targets[0].Name != "team-b" {
+	hub.setFile(t, observeUnitData+"    where: Annotations ? 'opt-in'\n")
+	if targets, _, err = o.plan(context.Background()); err != nil || len(targets) != 1 || targets[0].Name != "team-b" {
 		t.Fatalf("with a where: targets = %v, err = %v; want team-b only", targets, err)
 	}
 	// One ConfigHub refuses drops the rule and is not an error of the plan.
-	hub.put("cluster", "observe", observeUnitData+"    where: nonsense\n", nil)
-	if targets, err = o.plan(context.Background()); err != nil || len(targets) != 0 {
+	hub.setFile(t, observeUnitData+"    where: nonsense\n")
+	if targets, _, err = o.plan(context.Background()); err != nil || len(targets) != 0 {
 		t.Fatalf("with a refused where: targets = %v, err = %v; want none", targets, err)
 	}
 
-	hub.put("cluster", "observe", observeUnitData, nil)
-	targets, _ = o.plan(context.Background())
+	hub.setFile(t, observeUnitData)
+	targets, _, _ = o.plan(context.Background())
 	got := targets[0]
 	if got.Kind != "XCluster" || got.Name != "team-a" || got.UnitID != cluster.UnitID || got.SpaceSlug != "dev" || len(got.Paths) != 2 {
 		t.Errorf("target = %+v", got)
@@ -299,8 +321,7 @@ func TestObservedSlugLength(t *testing.T) {
 func TestObserveWritesChanges(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.targetObserve = "observe"
-	hub.put("cluster", "observe", observeUnitData, nil)
+	hub.setFile(t, observeUnitData)
 	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 	o, dyn := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "False"))
 
@@ -363,8 +384,7 @@ status:
 func TestObserveRestartWritesNothing(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.targetObserve = "observe"
-	hub.put("cluster", "observe", observeUnitData, nil)
+	hub.setFile(t, observeUnitData)
 	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 
 	for run := 0; run < 2; run++ {
@@ -386,13 +406,12 @@ func TestObserveRestartWritesNothing(t *testing.T) {
 	}
 }
 
-// Taking the rule or the Target's annotation away stops the watch; a failure to ask ConfigHub
+// Taking a rule away stops its watches; a failure to ask ConfigHub
 // keeps the watches there are.
 func TestObserveReconcile(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.targetObserve = "observe"
-	hub.put("cluster", "observe", observeUnitData, nil)
+	hub.setFile(t, observeUnitData)
 	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
 	ctx, cancel := context.WithCancel(context.Background())
@@ -412,21 +431,29 @@ func TestObserveReconcile(t *testing.T) {
 	hub.fail = nil
 
 	// A type the observe Unit no longer lists.
-	hub.put("cluster", "observe", "observe:\n  - apiVersion: apps/v1\n    kind: Deployment\n    paths: [status]\n", nil)
+	hub.setFile(t, "observe:\n  - apiVersion: apps/v1\n    kind: Deployment\n    paths: [status]\n")
 	o.refresh(ctx)
 	if o.watchCount() != 0 {
 		t.Errorf("%d watches after the rule was removed, want 0", o.watchCount())
 	}
 
-	hub.put("cluster", "observe", observeUnitData, nil)
+	hub.setFile(t, observeUnitData)
 	o.refresh(ctx)
 	if o.watchCount() != 1 {
 		t.Errorf("%d watches after the rule came back, want 1", o.watchCount())
 	}
-	hub.targetObserve = ""
+	// A file that can no longer be understood keeps them too.
+	if err := os.WriteFile(hub.file, []byte("observe: {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.refresh(ctx)
+	if o.watchCount() != 1 {
+		t.Errorf("%d watches after the file became malformed, want the 1 there was", o.watchCount())
+	}
+	hub.setFile(t, "observe: []\n")
 	o.refresh(ctx)
 	if o.watchCount() != 0 {
-		t.Errorf("%d watches after the target's annotation was removed, want 0", o.watchCount())
+		t.Errorf("%d watches after the rules were emptied, want 0", o.watchCount())
 	}
 }
 

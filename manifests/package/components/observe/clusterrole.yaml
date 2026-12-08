@@ -1,0 +1,27 @@
+# Copyright (C) ConfigHub, Inc.
+# SPDX-License-Identifier: MIT
+#
+# What k8sbot may read to observe: get, list and watch on each resource type
+# the observe file lists, and nothing until one is added here. Add a rule with
+# each type, in the same change as the file.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: k8sbot-observe
+rules: []
+#  - apiGroups: ["cert-manager.io"]
+#    resources: ["certificates"]
+#    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: k8sbot-observe
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: k8sbot-observe
+subjects:
+  - kind: ServiceAccount
+    name: k8sbot
+    namespace: confighubplaceholder

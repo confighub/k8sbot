@@ -42,6 +42,18 @@ spec:
         deploys a Space, and report status from HealthCheckReports, which the
         HealthCheck and ClusterHealthCheck this component adds produce.
 
+    - name: observe
+      path: components/observe
+      description: |
+        Copy fields of live resources, typically status, into ConfigHub Units.
+        Adds the observe file, which says which resource types and fields and
+        the Space to write to, as the k8sbot-observe ConfigMap, mounted as a
+        file. Uploaded to ConfigHub it is an AppConfig/YAML Unit,
+        k8sbot-observe, in the install's Space: edit it there and publish,
+        with the k8sbot-observe ClusterRole this component also adds, which
+        has to grant each type the file lists. As shipped the file lists none
+        and nothing is observed. Needs the target input.
+
   componentGroups:
     - name: controller
       description: The GitOps controller k8sbot drives.

@@ -130,6 +130,9 @@ status:
 
 func TestParseObserveSpec(t *testing.T) {
 	spec, err := parseObserveSpec([]byte(`
+configHub:
+  configName: observe.yaml
+space: " my-cluster-observed "
 observe:
   - apiVersion: platform.example.com/v1alpha1
     kind: XCluster
@@ -138,7 +141,7 @@ observe:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(spec.Observe) != 1 || spec.Observe[0].Kind != "XCluster" || len(spec.Observe[0].Paths) != 2 || spec.Observe[0].Where != "" {
+	if len(spec.Observe) != 1 || spec.Observe[0].Kind != "XCluster" || len(spec.Observe[0].Paths) != 2 || spec.Observe[0].Where != "" || spec.Space != "my-cluster-observed" {
 		t.Errorf("spec = %+v", spec)
 	}
 

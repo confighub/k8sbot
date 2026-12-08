@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -39,17 +40,13 @@ import (
 )
 
 const (
-	// observeAnnotation is the annotation of the Target that turns observing on
-	// for its cluster. Its value is the slug of the observe Unit, in the Target's
-	// Space, which says what to copy.
-	observeAnnotation = "confighub.com/observe"
 	// observedToolchain is the toolchain of the Units k8sbot writes: plain YAML
 	// that ConfigHub consumes itself, so they are in no Release.
 	observedToolchain = "AppConfig/YAML"
 
-	// observeRefresh is how often k8sbot asks ConfigHub what to observe. An
-	// observe Unit is in no Release, so no event says it changed; a published
-	// Release also asks at once.
+	// observeRefresh is how often k8sbot reads its observe file again and asks
+	// ConfigHub which Units its rules cover; a published Release also asks at
+	// once.
 	observeRefresh = time.Minute
 	// observeSettle coalesces the burst of updates a controller writes while it
 	// reconciles into one read of the object.
@@ -116,8 +113,8 @@ func (t observeTarget) observedSlug() string {
 // observeHub is what the observer asks of ConfigHub. hubObserver is the real
 // one.
 type observeHub interface {
-	// target reads the Target k8sbot runs for.
-	target(ctx context.Context) (observedTarget, error)
+	// targetID resolves the Target k8sbot runs for.
+	targetID(ctx context.Context) (uuid.UUID, error)
 	// ruleUnits lists the Units released to the Target that hold a resource of
 	// the rule's type and match the rule's where, if it has one.
 	ruleUnits(ctx context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error)
@@ -129,28 +126,19 @@ type observeHub interface {
 	writeUnitData(ctx context.Context, spaceID, unitID uuid.UUID, data []byte, description string) error
 }
 
-// observedTarget is what the observer reads of the Target.
-type observedTarget struct {
-	ID, SpaceID uuid.UUID
-	Name        string // as space/slug, for the log
-	// ObserveUnit is the value of observeAnnotation: empty when the Target does
-	// not ask for observing.
-	ObserveUnit string
-}
-
 // observer copies selected fields of live resources, typically their status,
 // into ConfigHub Units.
 //
-// What it observes is decided in ConfigHub, on the Target of the cluster. The
-// Target's observeAnnotation names an observe Unit in the Target's Space, which
-// lists resource types, the fields to copy from each, and optionally a filter
-// on Units. Every resource of a listed type that a Unit released to the Target
-// declares, in a Unit the filter matches, is watched, by name, on the cluster
-// k8sbot runs in. Nothing else is watched: no type the observe Unit does not
-// list, and no object no Unit declares. k8sbot reads all of it with the grants
-// it has on the Target, and View on the one observe Unit.
+// Which fields of which resource types is k8sbot's own configuration: the
+// observe file (OBSERVE_CONFIG_FILE), read again at every refresh, lists
+// resource types, the fields to copy from each, and optionally a filter on
+// Units. Which resources is decided by the configuration in ConfigHub: every
+// resource of a listed type that a Unit released to k8sbot's Target declares,
+// in a Unit the filter matches, is watched, by name, on the cluster k8sbot runs
+// in. Nothing else is watched: no type the file does not list, and no object no
+// Unit declares. k8sbot reads those Units with the grants it has on the Target.
 //
-// Each observed resource is written to its own Unit in the observed Space: the
+// Each observed resource is written to its own Unit in the Space the file names: the
 // resource's identity and the selected fields, in the resource's own shape, as
 // AppConfig/YAML. k8sbot writes there and only reads the deployment Spaces. A
 // write happens only when the selected fields changed, so a Revision of an
@@ -160,26 +148,31 @@ type observedTarget struct {
 // Like live status, it is best-effort feedback: a failure is logged and tried
 // again at the next refresh or change.
 type observer struct {
-	hub           observeHub
-	dyn           dynamic.Interface
-	mapper        meta.RESTMapper
-	observedSpace string
+	hub    observeHub
+	dyn    dynamic.Interface
+	mapper meta.RESTMapper
+	// file is the path of the observe file.
+	file string
 
 	settle, minInterval time.Duration
 
 	queue workqueue.TypedDelayingInterface[string]
 	kick  chan struct{}
 
-	// mu guards targets and watches, which the refresh loop writes and the worker
-	// reads.
+	// mu guards targets, watches and space, which the refresh loop writes and the
+	// worker reads.
 	mu      sync.Mutex
 	targets map[string]observeTarget
 	watches map[string]*observeWatch
+	// space is the slug of the Space observed Units are written to, as the
+	// file last read names it.
+	space string
 
 	// The rest belongs to one goroutine each. The refresh loop: sources, warned.
-	// The worker: observedSpaceID, written.
+	// The worker: observedSpace, observedSpaceID, written.
 	sources         map[uuid.UUID]observeSource
 	warned          map[string]bool
+	observedSpace   string
 	observedSpaceID uuid.UUID
 	written         map[string]observedWrite
 }
@@ -194,7 +187,6 @@ type observeWatch struct {
 // DataHash stays the same.
 type observeSource struct {
 	dataHash  string
-	spec      observeSpec
 	resources []observedResource
 }
 
@@ -225,24 +217,24 @@ func newObserver(cfg config, hub *cubapi.Client) (*observer, error) {
 		return nil, err
 	}
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(disco))
-	return buildObserver(hubObserver{client: hub, targetRef: cfg.Target}, dyn, mapper, cfg.ObservedSpace), nil
+	return buildObserver(hubObserver{client: hub, targetRef: cfg.Target}, dyn, mapper, cfg.ObserveFile), nil
 }
 
-func buildObserver(hub observeHub, dyn dynamic.Interface, mapper meta.RESTMapper, observedSpace string) *observer {
+func buildObserver(hub observeHub, dyn dynamic.Interface, mapper meta.RESTMapper, file string) *observer {
 	return &observer{
-		hub:           hub,
-		dyn:           dyn,
-		mapper:        mapper,
-		observedSpace: observedSpace,
-		settle:        observeSettle,
-		minInterval:   observeMinInterval,
-		queue:         workqueue.NewTypedDelayingQueue[string](),
-		kick:          make(chan struct{}, 1),
-		targets:       map[string]observeTarget{},
-		watches:       map[string]*observeWatch{},
-		sources:       map[uuid.UUID]observeSource{},
-		warned:        map[string]bool{},
-		written:       map[string]observedWrite{},
+		hub:         hub,
+		dyn:         dyn,
+		mapper:      mapper,
+		file:        file,
+		settle:      observeSettle,
+		minInterval: observeMinInterval,
+		queue:       workqueue.NewTypedDelayingQueue[string](),
+		kick:        make(chan struct{}, 1),
+		targets:     map[string]observeTarget{},
+		watches:     map[string]*observeWatch{},
+		sources:     map[uuid.UUID]observeSource{},
+		warned:      map[string]bool{},
+		written:     map[string]observedWrite{},
 	}
 }
 
@@ -278,10 +270,15 @@ func (o *observer) Run(ctx context.Context) error {
 	}
 }
 
-// refresh asks ConfigHub what to observe and brings the watches in line. When
-// ConfigHub cannot be asked, the watches stay as they are.
+// refresh reads what to observe and brings the watches in line. When the file
+// cannot be read or ConfigHub cannot be asked, the watches stay as they are.
 func (o *observer) refresh(ctx context.Context) {
-	targets, err := o.plan(ctx)
+	targets, space, err := o.plan(ctx)
+	if err == nil {
+		o.mu.Lock()
+		o.space = space
+		o.mu.Unlock()
+	}
 	if err != nil {
 		if ctx.Err() == nil {
 			log.Printf("[WARN] k8sbot: observe: reading what to observe failed, keeping the %d current watches: %v", o.watchCount(), err)
@@ -308,49 +305,48 @@ func (o *observer) warnOnce(seen map[string]bool, subject, format string, args .
 	log.Printf("[WARN] k8sbot: observe: %s: %s", subject, message)
 }
 
-// plan reads the Target's observe Unit and returns the resources to observe, in
-// a stable order. A Target that asks for nothing, or whose observe Unit is
-// missing or malformed, gives none, with a warning; an error means ConfigHub
-// could not be asked at all.
-func (o *observer) plan(ctx context.Context) ([]observeTarget, error) {
-	target, err := o.hub.target(ctx)
+// plan reads the observe file and returns the resources to observe, in a
+// stable order, and the Space to write them to. A file that names no Space or
+// no rule gives none, with a warning. An error means the file could not be
+// read or understood, or ConfigHub could not be asked.
+func (o *observer) plan(ctx context.Context) ([]observeTarget, string, error) {
+	data, err := os.ReadFile(o.file)
 	if err != nil {
-		return nil, fmt.Errorf("read the target: %w", err)
+		return nil, "", fmt.Errorf("read the observe file: %w", err)
+	}
+	spec, err := parseObserveSpec(data)
+	if err != nil {
+		return nil, "", fmt.Errorf("the observe file %s: %w", o.file, err)
 	}
 	seenWarnings := map[string]bool{}
 	seenSources := map[uuid.UUID]bool{}
-	finish := func(targets []observeTarget) ([]observeTarget, error) {
+	finish := func(targets []observeTarget) ([]observeTarget, string, error) {
 		o.warned = seenWarnings
 		for id := range o.sources {
 			if !seenSources[id] {
 				delete(o.sources, id)
 			}
 		}
-		return targets, nil
+		return targets, spec.Space, nil
 	}
-
-	if target.ObserveUnit == "" {
-		o.warnOnce(seenWarnings, "target "+target.Name, "has no %s annotation naming an observe unit; nothing is observed", observeAnnotation)
+	if spec.Space == "" || len(spec.Observe) == 0 {
+		o.warnOnce(seenWarnings, o.file, "names no space or no rule under observe; nothing is observed")
 		return finish(nil)
 	}
-	spec, err := o.loadSpec(ctx, target.SpaceID, target.ObserveUnit, seenSources)
+	targetID, err := o.hub.targetID(ctx)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		o.warnOnce(seenWarnings, "observe unit "+target.ObserveUnit+" of target "+target.Name, "%v", err)
-		return finish(nil)
+		return nil, "", fmt.Errorf("resolve the target: %w", err)
 	}
 
 	var targets []observeTarget
 	for _, rule := range spec.Observe {
-		units, err := o.hub.ruleUnits(ctx, target.ID, rule)
+		units, err := o.hub.ruleUnits(ctx, targetID, rule)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, "", ctx.Err()
 			}
 			// A where ConfigHub refuses is the rule's fault, and the other rules
-			// still stand. An outage fails the Target read above first.
+			// still stand. An outage fails the Target lookup above first.
 			o.warnOnce(seenWarnings, "rule for "+rule.APIVersion+" "+rule.Kind, "listing its units failed: %v", err)
 			continue
 		}
@@ -364,7 +360,7 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, error) {
 			resources, err := o.loadResources(ctx, unit, seenSources)
 			if err != nil {
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return nil, "", ctx.Err()
 				}
 				o.warnOnce(seenWarnings, unit.SpaceSlug+"/"+unit.Slug, "%v", err)
 				continue
@@ -391,32 +387,6 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, error) {
 		targets = targets[:observeMaxResources]
 	}
 	return finish(targets)
-}
-
-// loadSpec reads the observe Unit of that slug. It returns nil with an error
-// that says what is wrong with it.
-func (o *observer) loadSpec(ctx context.Context, spaceID uuid.UUID, slug string, seen map[uuid.UUID]bool) (*observeSpec, error) {
-	unit, err := o.hub.findUnit(ctx, spaceID, slug)
-	if err != nil {
-		return nil, fmt.Errorf("find the observe unit: %w", err)
-	}
-	if unit == nil {
-		return nil, fmt.Errorf("no such unit in the target's space, or k8sbot's identity cannot view it")
-	}
-	seen[unit.UnitID] = true
-	if cached, ok := o.sources[unit.UnitID]; ok && cached.dataHash == unit.DataHash && unit.DataHash != "" {
-		return &cached.spec, nil
-	}
-	data, err := o.hub.unitData(ctx, spaceID, unit.UnitID)
-	if err != nil {
-		return nil, fmt.Errorf("read the observe unit: %w", err)
-	}
-	spec, err := parseObserveSpec(data)
-	if err != nil {
-		return nil, fmt.Errorf("not a usable observe unit: %w", err)
-	}
-	o.sources[unit.UnitID] = observeSource{dataHash: unit.DataHash, spec: spec}
-	return &spec, nil
 }
 
 // loadResources reads the resources a Unit declares, from its head Revision.
@@ -586,9 +556,15 @@ func (o *observer) report(ctx context.Context, key string) error {
 	o.mu.Lock()
 	target, wanted := o.targets[key]
 	watch := o.watches[key]
+	space := o.space
 	o.mu.Unlock()
 	if !wanted || watch == nil {
 		return nil
+	}
+	if space != o.observedSpace {
+		// The file names another Space: nothing written so far is there.
+		o.observedSpace, o.observedSpaceID = space, uuid.Nil
+		o.written = map[string]observedWrite{}
 	}
 	object := pickObserved(watch.informer.GetStore().List(), target)
 	if object == nil {
@@ -729,15 +705,12 @@ type hubObserver struct {
 	targetRef string
 }
 
-func (h hubObserver) target(ctx context.Context) (observedTarget, error) {
+func (h hubObserver) targetID(ctx context.Context) (uuid.UUID, error) {
 	target, err := resolveTarget(ctx, h.client, cubapi.ParseRef(h.targetRef))
 	if err != nil {
-		return observedTarget{}, err
+		return uuid.Nil, err
 	}
-	return observedTarget{
-		ID: target.TargetID, SpaceID: target.SpaceID, Name: h.targetRef,
-		ObserveUnit: strings.TrimSpace(target.Annotations[observeAnnotation]),
-	}, nil
+	return target.TargetID, nil
 }
 
 func (h hubObserver) ruleUnits(ctx context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error) {

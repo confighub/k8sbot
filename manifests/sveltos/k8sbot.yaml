@@ -299,16 +299,17 @@ spec:
             #   value: "false"
 
             # ── Observing resources ──────────────────────────────────────────
-            # Slug of the ConfigHub Space k8sbot writes observed resources to.
-            # Set, k8sbot reads the observe Unit that the confighub.com/observe
-            # annotation of CONFIGHUB_TARGET names, watches the resources it
-            # selects among those released to the Target, and copies the fields
-            # it lists (status, typically) into one Unit per resource in this
-            # Space. It needs get, list and watch on each observed resource
-            # type, which this manifest does not grant; see "Observing
-            # resources" in the README. Unset, it observes nothing.
-            # - name: CONFIGHUB_OBSERVED_SPACE
-            #   value: my-cluster-observed
+            # Path of the observe file: which fields of which resource types
+            # k8sbot copies into ConfigHub Units (status, typically), and the
+            # Space it writes them to. Set, with CONFIGHUB_TARGET, k8sbot watches
+            # the resources of those types that the Units released to the Target
+            # declare. Mount the file from a ConfigMap, as a directory so that a
+            # change reaches the pod; k8sbot reads it again every minute. It
+            # needs get, list and watch on each observed resource type, which
+            # this manifest does not grant; see "Observing resources" in the
+            # README. Unset, it observes nothing.
+            # - name: OBSERVE_CONFIG_FILE
+            #   value: /etc/k8sbot/observe.yaml
 
             # ── Metrics ──────────────────────────────────────────────────────
             # Address k8sbot serves Prometheus metrics on, at /metrics: sync
