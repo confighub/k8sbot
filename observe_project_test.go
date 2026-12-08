@@ -62,12 +62,12 @@ status:
     arn: arn:aws:eks:us-east-1:111122223333:cluster/team-a
     endpoint: https://team-a.example.com
   conditions:
-    Ready:
-      reason: Creating
-      status: "False"
-    Synced:
-      reason: ReconcileSuccess
-      status: "True"
+  - reason: Creating
+    status: "False"
+    type: Ready
+  - reason: ReconcileSuccess
+    status: "True"
+    type: Synced
 `
 	if string(got) != want {
 		t.Errorf("projection:\n%s\nwant:\n%s", got, want)
@@ -106,8 +106,8 @@ func TestProjectObservedNestedPaths(t *testing.T) {
 	if string(a) != string(b) {
 		t.Errorf("order of paths changed the projection:\n%s\n---\n%s", a, b)
 	}
-	if !strings.Contains(string(a), "observedGeneration: 4") || !strings.Contains(string(a), "Ready:") {
-		t.Errorf("status was not copied whole with its conditions keyed by type:\n%s", a)
+	if !strings.Contains(string(a), "observedGeneration: 4") || !strings.Contains(string(a), "type: Ready") || strings.Contains(string(a), "lastTransitionTime") {
+		t.Errorf("status was not copied whole with its conditions tidied:\n%s", a)
 	}
 }
 
@@ -125,6 +125,73 @@ status:
 	// Two elements share a type, so this is not a list of conditions.
 	if !strings.Contains(string(got), "- address: 10.0.0.1") || !strings.Contains(string(got), "- a\n") {
 		t.Errorf("lists that are not conditions were rewritten:\n%s", got)
+	}
+}
+
+// ConfigHub's path syntax: ?key=value picks a list element by one of its
+// fields, and * every element. What is kept of a list stays a list, so the
+// path that selected an element finds it in the result too.
+func TestProjectObservedAssociativePaths(t *testing.T) {
+	service := `
+apiVersion: v1
+kind: Service
+metadata:
+  name: traefik-private
+  namespace: traefik
+status:
+  loadBalancer:
+    ingress:
+      - hostname: private.example.ts.net
+      - ip: 100.64.0.7
+        ipMode: VIP
+        ports:
+          - port: 443
+            protocol: TCP
+  conditions:
+    - type: Ready
+      status: "True"
+      lastTransitionTime: "2026-12-01T10:00:00Z"
+    - type: Degraded
+      status: "False"
+`
+	for name, c := range map[string]struct {
+		paths []string
+		want  string
+	}{
+		"an element by one of its fields": {
+			[]string{"status.loadBalancer.ingress.?ipMode=VIP.ip"},
+			"status:\n  loadBalancer:\n    ingress:\n    - ip: 100.64.0.7\n      ipMode: VIP\n",
+		},
+		"a whole element": {
+			[]string{"status.loadBalancer.ingress.?ipMode=VIP"},
+			"status:\n  loadBalancer:\n    ingress:\n    - ip: 100.64.0.7\n      ipMode: VIP\n      ports:\n      - port: 443\n        protocol: TCP\n",
+		},
+		"one condition, without its timestamp": {
+			[]string{"status.conditions.?type=Ready"},
+			"status:\n  conditions:\n  - status: \"True\"\n    type: Ready\n",
+		},
+		"a field of every element": {
+			[]string{"status.conditions.*.status"},
+			"status:\n  conditions:\n  - status: \"True\"\n  - status: \"False\"\n",
+		},
+		"an element that is not there": {
+			[]string{"status.conditions.?type=Absent.status", "status.missing.?a=b"},
+			"",
+		},
+	} {
+		got, err := encodeObserved(projectObserved(decodeObject(t, service), c.paths))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "apiVersion: v1\nkind: Service\nmetadata:\n  name: traefik-private\n  namespace: traefik\n" + c.want
+		if string(got) != want {
+			t.Errorf("%s:\n%s\nwant:\n%s", name, got, want)
+		}
+		// The same path selects the same thing in the result.
+		again, _ := encodeObserved(projectObserved(decodeObject(t, string(got)), c.paths))
+		if string(again) != string(got) {
+			t.Errorf("%s: projecting the result again changed it:\n%s", name, again)
+		}
 	}
 }
 

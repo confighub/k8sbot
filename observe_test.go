@@ -111,6 +111,9 @@ func (h *fakeObserveHub) ruleUnits(_ context.Context, targetID uuid.UUID, rule o
 		if !strings.Contains(string(h.data[unit.UnitID]), "kind: "+rule.Kind+"\n") {
 			continue
 		}
+		if rule.WhereData != "" && !strings.Contains(string(h.data[unit.UnitID]), strings.TrimSuffix(strings.Replace(rule.WhereData, " = '", ": ", 1), "'")) {
+			continue
+		}
 		switch rule.Where {
 		case "":
 		case "Annotations ? 'opt-in'":
@@ -286,6 +289,11 @@ func TestObservePlan(t *testing.T) {
 	if targets, _, err = o.plan(context.Background()); err != nil || len(targets) != 1 || targets[0].Name != "team-b" {
 		t.Fatalf("with a where: targets = %v, err = %v; want team-b only", targets, err)
 	}
+	// So does a whereData, by what the Units hold: "key = 'value'" in this fake.
+	hub.setFile(t, observeUnitData+"    whereData: name = 'team-b'\n")
+	if targets, _, err = o.plan(context.Background()); err != nil || len(targets) != 1 || targets[0].Name != "team-b" {
+		t.Fatalf("with a whereData: targets = %v, err = %v; want team-b only", targets, err)
+	}
 	// One ConfigHub refuses drops the rule and is not an error of the plan.
 	hub.setFile(t, observeUnitData+"    where: nonsense\n")
 	if targets, _, err = o.plan(context.Background()); err != nil || len(targets) != 0 {
@@ -384,8 +392,8 @@ status:
   atProvider:
     endpoint: https://team-a.example.com
   conditions:
-    Ready:
-      status: "False"
+  - status: "False"
+    type: Ready
 `
 	if data != want {
 		t.Errorf("observed data:\n%s\nwant:\n%s", data, want)

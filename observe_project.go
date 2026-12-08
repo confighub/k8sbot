@@ -6,13 +6,17 @@ package main
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/confighub/sdk/core/configkit/yamlkit"
+	"github.com/confighub/sdk/core/function/api"
+	"github.com/confighub/sdk/core/third_party/gaby"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/yaml"
 )
 
-// conditionNoise names the fields dropped from every condition: they change
+// conditionNoise names the fields left out of every condition: they change
 // when a controller re-checks, not when what it found changes, so copying them
 // would write a Revision for every heartbeat.
 var conditionNoise = map[string]bool{
@@ -26,13 +30,21 @@ var conditionNoise = map[string]bool{
 // observeRule is one entry of an observe Unit: the paths to copy from every
 // resource of one type.
 type observeRule struct {
-	APIVersion string   `json:"apiVersion"`
-	Kind       string   `json:"kind"`
-	Paths      []string `json:"paths"`
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	// Paths are the fields to copy, in ConfigHub's path syntax, the one
+	// functions and Links use: dotted keys, ?key=value to pick a list element by
+	// one of its fields (status.loadBalancer.ingress.?ipMode=VIP.ip), * for
+	// every element or key.
+	Paths []string `json:"paths"`
 	// Where narrows the rule to the Units a ConfigHub filter on Units matches,
 	// such as "Annotations ? 'confighub.com/observe'" or "Labels.Tier = 'edge'".
 	// Empty, the rule covers every Unit released to the Target.
 	Where string `json:"where,omitempty"`
+	// WhereData narrows the rule to the Units holding a resource of the rule's
+	// type that a ConfigHub data filter matches, such as
+	// "spec.type = 'LoadBalancer'".
+	WhereData string `json:"whereData,omitempty"`
 }
 
 // observeSpec is the observe file, which in ConfigHub is an AppConfig/YAML
@@ -45,7 +57,8 @@ type observeRule struct {
 //	    paths:
 //	      - status.atProvider
 //	      - status.conditions
-//	    where: Labels.Tier = 'edge'    # optional
+//	    where: Labels.Tier = 'edge'           # optional
+//	    whereData: spec.region = 'us-east-1'  # optional
 type observeSpec struct {
 	// Space is the slug of the Space observed Units are written to.
 	Space   string        `json:"space"`
@@ -84,7 +97,7 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 			return observeSpec{}, fmt.Errorf("observe[%d]: Secrets are not observed", i)
 		}
 		for _, path := range rule.Paths {
-			if len(splitPath(path)) == 0 {
+			if cleanPath(path) == "" {
 				return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): empty path", i, rule.APIVersion, rule.Kind)
 			}
 		}
@@ -92,22 +105,20 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 	return spec, nil
 }
 
-// splitPath splits a dotted path into its keys. A leading dot is allowed, as
-// in .status.atProvider. Keys are map keys only: a path does not index a list.
-func splitPath(path string) []string {
-	var keys []string
-	for key := range strings.SplitSeq(strings.TrimSpace(path), ".") {
-		if key != "" {
-			keys = append(keys, key)
-		}
-	}
-	return keys
+// cleanPath trims a path and the leading dot it may be written with, as in
+// .status.atProvider.
+func cleanPath(path string) string {
+	return strings.TrimLeft(strings.TrimSpace(path), ".")
 }
 
 // projectObserved returns what k8sbot records of a live object: its identity
 // (apiVersion, kind, metadata.name, metadata.namespace) and the value at each
-// of paths, at the same place in the document. A path the object does not have
-// is left out. Lists of conditions are rewritten by normalizeObserved.
+// of paths, at the same place in the document. A path the object does not
+// have is left out. Of a list a path reaches into, only the elements it
+// selects are kept, still as a list, and an element picked by ?key=value
+// keeps that key, so the path that selected a value finds it in the result
+// too, which is what a Link from the observed Unit needs. Lists of conditions are tidied by
+// normalizeObserved.
 //
 // The result holds nothing that changes between two reads of an object whose
 // selected fields did not change, so its encoding doubles as the signature that
@@ -129,62 +140,137 @@ func projectObserved(object map[string]any, paths []string) map[string]any {
 		out["metadata"] = identity
 	}
 
+	// ConfigHub's own resolver turns each path into the concrete paths it
+	// selects in this object.
+	var resolved [][]string
+	if encoded, err := yaml.Marshal(object); err == nil {
+		if doc, err := gaby.ParseYAML(encoded); err == nil {
+			for _, path := range paths {
+				found, err := yamlkit.ResolveAssociativePaths(doc, api.UnresolvedPath(cleanPath(path)), "", false, nil)
+				if err != nil {
+					continue
+				}
+				asked := gaby.DotPathToSlice(cleanPath(path))
+				for _, info := range found {
+					segments := gaby.DotPathToSlice(string(info.Path))
+					resolved = append(resolved, segments)
+					// An element picked by ?key=value keeps that key, or the
+					// same path would not find the element in the result.
+					for i, segment := range asked {
+						if len(asked) != len(segments) || !strings.HasPrefix(segment, "?") {
+							continue
+						}
+						key, _, _ := strings.Cut(strings.TrimPrefix(segment, "?"), "=")
+						key, _, _ = strings.Cut(key, ":")
+						resolved = append(resolved, append(append([]string(nil), segments[:i+1]...), key))
+					}
+				}
+			}
+		}
+	}
 	// Shorter paths first, so that status and then status.conditions leaves the
 	// narrower one inside the wider rather than replaced by it.
-	sorted := append([]string(nil), paths...)
-	sort.SliceStable(sorted, func(i, j int) bool { return len(splitPath(sorted[i])) < len(splitPath(sorted[j])) })
-	for _, path := range sorted {
-		keys := splitPath(path)
-		value, ok := lookupPath(object, keys)
-		if !ok {
-			continue
+	sort.SliceStable(resolved, func(i, j int) bool { return len(resolved[i]) < len(resolved[j]) })
+	var selected any = out
+	for _, segments := range resolved {
+		if placed, ok := placeAt(selected, object, segments); ok {
+			selected = placed
 		}
-		setPath(out, keys, normalizeObserved(runtime.DeepCopyJSONValue(value)))
 	}
+	out, _ = normalizeObserved(denseLists(selected)).(map[string]any)
 	return out
 }
 
-// lookupPath reads the value at keys, descending through maps only.
-func lookupPath(object map[string]any, keys []string) (any, bool) {
-	var current any = object
-	for _, key := range keys {
-		m, ok := current.(map[string]any)
-		if !ok {
-			return nil, false
-		}
-		if current, ok = m[key]; !ok {
-			return nil, false
-		}
+// sparseList is a list of which only some elements were selected, by index.
+type sparseList map[int]any
+
+// placeAt copies the value at segments in src into dst, at the same place,
+// and returns dst, made if it was nil. A segment is a map key, or an index
+// where src is a list. It reports whether src has the value.
+func placeAt(dst, src any, segments []string) (any, bool) {
+	if len(segments) == 0 {
+		return runtime.DeepCopyJSONValue(src), true
 	}
-	return current, true
+	switch source := src.(type) {
+	case map[string]any:
+		value, ok := source[segments[0]]
+		if !ok {
+			return dst, false
+		}
+		into, _ := dst.(map[string]any)
+		if into == nil {
+			into = map[string]any{}
+		}
+		child, ok := placeAt(into[segments[0]], value, segments[1:])
+		if !ok {
+			return dst, false
+		}
+		into[segments[0]] = child
+		return into, true
+	case []any:
+		index, err := strconv.Atoi(segments[0])
+		if err != nil || index < 0 || index >= len(source) {
+			return dst, false
+		}
+		// A wider path copied the whole list already: the element is in it.
+		if whole, ok := dst.([]any); ok && index < len(whole) {
+			child, ok := placeAt(whole[index], source[index], segments[1:])
+			if ok {
+				whole[index] = child
+			}
+			return whole, ok
+		}
+		into, _ := dst.(sparseList)
+		if into == nil {
+			into = sparseList{}
+		}
+		child, ok := placeAt(into[index], source[index], segments[1:])
+		if !ok {
+			return dst, false
+		}
+		into[index] = child
+		return into, true
+	}
+	return dst, false
 }
 
-// setPath writes value at keys, making the maps on the way. A value in the way
-// that is not a map is replaced.
-func setPath(object map[string]any, keys []string, value any) {
-	for _, key := range keys[:len(keys)-1] {
-		next, ok := object[key].(map[string]any)
-		if !ok {
-			next = map[string]any{}
-			object[key] = next
+// denseLists turns every sparseList under value into a list of its elements,
+// in the order they have in the object.
+func denseLists(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			typed[key] = denseLists(child)
 		}
-		object = next
+		return typed
+	case []any:
+		for i, child := range typed {
+			typed[i] = denseLists(child)
+		}
+		return typed
+	case sparseList:
+		indexes := make([]int, 0, len(typed))
+		for index := range typed {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+		list := make([]any, 0, len(typed))
+		for _, index := range indexes {
+			list = append(list, denseLists(typed[index]))
+		}
+		return list
 	}
-	object[keys[len(keys)-1]] = value
+	return value
 }
 
-// normalizeObserved rewrites every list of conditions under value as a map
-// keyed by condition type, without the fields in conditionNoise:
-//
-//	conditions:
-//	  Ready:
-//	    status: "True"
-//	    reason: Available
+// normalizeObserved tidies every list of conditions under value: the fields in
+// conditionNoise are left out, and the list is ordered by condition type. It
+// stays a list, in the resource's own shape, where a path picks a condition by
+// its type: status.conditions.?type=Ready.status.
 //
 // A list is one of conditions when it is not empty and each element is a map
-// with a string type no other element has. Keyed by type, a condition has a
-// path that does not depend on the order a controller wrote the list in, which
-// is what a Link or a filter needs, and reordering alone changes nothing.
+// with a string type no other element has. Ordered by type, a controller that
+// writes the same conditions in another order changes nothing.
 func normalizeObserved(value any) any {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -193,44 +279,42 @@ func normalizeObserved(value any) any {
 		}
 		return typed
 	case []any:
-		if conditions, ok := conditionsByType(typed); ok {
-			return conditions
-		}
 		for i, child := range typed {
 			typed[i] = normalizeObserved(child)
+		}
+		if isConditions(typed) {
+			for _, element := range typed {
+				condition := element.(map[string]any)
+				for key := range conditionNoise {
+					delete(condition, key)
+				}
+			}
+			sort.SliceStable(typed, func(i, j int) bool {
+				return typed[i].(map[string]any)["type"].(string) < typed[j].(map[string]any)["type"].(string)
+			})
 		}
 		return typed
 	}
 	return value
 }
 
-func conditionsByType(list []any) (map[string]any, bool) {
+func isConditions(list []any) bool {
 	if len(list) == 0 {
-		return nil, false
+		return false
 	}
-	byType := make(map[string]any, len(list))
+	seen := make(map[string]bool, len(list))
 	for _, element := range list {
 		condition, ok := element.(map[string]any)
 		if !ok {
-			return nil, false
+			return false
 		}
 		conditionType, ok := condition["type"].(string)
-		if !ok || conditionType == "" {
-			return nil, false
+		if !ok || conditionType == "" || seen[conditionType] {
+			return false
 		}
-		if _, duplicate := byType[conditionType]; duplicate {
-			return nil, false
-		}
-		kept := make(map[string]any, len(condition))
-		for key, value := range condition {
-			if key == "type" || conditionNoise[key] {
-				continue
-			}
-			kept[key] = normalizeObserved(value)
-		}
-		byType[conditionType] = kept
+		seen[conditionType] = true
 	}
-	return byType, true
+	return true
 }
 
 // encodeObserved renders a projection as YAML. Keys are sorted, so the same

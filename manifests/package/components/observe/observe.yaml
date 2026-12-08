@@ -16,17 +16,23 @@ configHub:
 space: ""
 
 # One rule per resource type. A rule covers every resource of the type that a
-# Unit released to k8sbot's Target declares; where, a ConfigHub filter on
-# Units, narrows it.
+# Unit released to k8sbot's Target declares. where, a ConfigHub filter on
+# Units, and whereData, one on what they hold, narrow it. paths are in
+# ConfigHub's path syntax: ?key=value picks a list element by one of its fields.
 observe: []
 #  - apiVersion: cert-manager.io/v1
 #    kind: Certificate
 #    paths:
 #      - status.notAfter
-#      - status.conditions
+#      - status.conditions.?type=Ready
 #  - apiVersion: apps/v1
 #    kind: Deployment
 #    paths:
 #      - status.readyReplicas
 #      - status.conditions
 #    where: Labels.Tier = 'edge'
+#  - apiVersion: v1
+#    kind: Service
+#    paths:
+#      - status.loadBalancer.ingress
+#    whereData: spec.type = 'LoadBalancer'

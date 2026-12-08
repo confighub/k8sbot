@@ -136,7 +136,7 @@ type observeHub interface {
 	// targetID resolves the Target k8sbot runs for.
 	targetID(ctx context.Context) (uuid.UUID, error)
 	// ruleUnits lists the Units released to the Target that hold a resource of
-	// the rule's type and match the rule's where, if it has one.
+	// the rule's type and match the rule's where and whereData, if it has them.
 	ruleUnits(ctx context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error)
 	// findUnit returns the Unit of that slug in the Space, or nil.
 	findUnit(ctx context.Context, spaceID uuid.UUID, slug string) (*goclientnew.Unit, error)
@@ -752,7 +752,12 @@ func (h hubObserver) ruleUnits(ctx context.Context, targetID uuid.UUID, rule obs
 	where = where.And(rule.Where)
 	resourceType := rule.APIVersion + "/" + rule.Kind
 	listed, err := cubapi.ListUnits(ctx, h.client, where, cubapi.ListOpts{Include: "SpaceID"},
-		func(params *goclientnew.ListAllUnitsParams) { params.ResourceType = &resourceType })
+		func(params *goclientnew.ListAllUnitsParams) {
+			params.ResourceType = &resourceType
+			if rule.WhereData != "" {
+				params.WhereData = &rule.WhereData
+			}
+		})
 	if err != nil {
 		return nil, err
 	}

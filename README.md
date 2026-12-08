@@ -83,18 +83,30 @@ observe:
       - status.atProvider
       - status.conditions
     where: Labels.Tier = 'edge'
+  - apiVersion: v1
+    kind: Service
+    paths:
+      - status.loadBalancer.ingress
+    whereData: spec.type = 'LoadBalancer'
 ```
 
-Which resources are observed follows from the configuration in ConfigHub. A rule covers every resource of its type in the Units released to k8sbot's Target. Its optional `where` is a ConfigHub filter on Units and narrows the rule to the Units it matches: by a label, by the presence of an annotation (`Annotations ? 'example.com/observe'`), or by Space (`Space.Slug LIKE 'prod-%'`). A filter is clauses joined by `AND`, without parentheses. There is one rule per type. A file with no `space` or no rule observes nothing.
+Which resources are observed follows from the configuration in ConfigHub. A rule covers every resource of its type in the Units released to k8sbot's Target, narrowed by two optional filters, both in ConfigHub's own filter language, the one `cub unit list` takes, and evaluated by ConfigHub:
+
+- `where` filters on the Unit, as `--where` does: by a label, by the presence of an annotation (`Annotations ? 'example.com/observe'`), or by Space (`Space.Slug LIKE 'prod-%'`).
+- `whereData` filters on what the Unit holds, as `--where-data` does: the Units with a resource of the rule's type that matches (`spec.type = 'LoadBalancer'`). Every resource of the type in such a Unit is observed.
+
+A filter is clauses joined by `AND`, without parentheses. There is one rule per type. A file with no `space` or no rule observes nothing.
+
+`paths` are in ConfigHub's path syntax, the one functions and Links use: dotted keys, `?key=value` to pick a list element by one of its fields (`status.loadBalancer.ingress.?ipMode=VIP.ip`, `status.conditions.?type=Ready`), and `*` for every element or key.
 
 The installer package's `observe` component adds the file as the `k8sbot-observe` ConfigMap, mounted at `/etc/k8sbot`, and a `k8sbot-observe` ClusterRole for the types it lists. Uploaded to ConfigHub, the file is an AppConfig/YAML Unit of k8sbot's Space, rendered into the ConfigMap: edit the Unit, add the type to the ClusterRole Unit, and publish them together. With the plain manifests, create the ConfigMap and mount it as a directory, not as a `subPath`, which is never refreshed.
 
 k8sbot reads the file and asks ConfigHub which Units its rules cover every minute and after every event it receives, and keeps one watch per observed resource, by name, on the cluster it runs in. It watches no type the file does not list and no object no Unit declares, and at most 500 resources; the rest are named in its log. A file it cannot read or understand leaves the watches as they are, with a warning. A namespaced resource declared without a namespace is watched by name in every namespace. A live object stamped (`confighub.com/origin`) as coming from another Unit is not taken for the Unit's.
 
-Each observed resource is written to its own Unit in the observed Space, named `<kind>.<namespace>.<name>` in lower case (`certificate.traefik.int-wildcard`; `nodepool.general` for a cluster-scoped resource), as AppConfig/YAML: `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the value at each path, where the resource has it. A path is dotted map keys (`status.atProvider`); it does not index a list. Two things are changed on the way, so that a Revision of an observed Unit means a selected field changed:
+Each observed resource is written to its own Unit in the observed Space, named `<kind>.<namespace>.<name>` in lower case (`certificate.traefik.int-wildcard`; `nodepool.general` for a cluster-scoped resource), as AppConfig/YAML: `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the value at each path, where the resource has it, at the place it has in the resource. Of a list a path reaches into, only the elements it selects are kept, as a list, and an element picked by `?key=value` keeps that key, so the path that selected a value on the cluster selects it in the observed Unit too, for a Link to read. Two things are changed in lists of conditions, so that a Revision of an observed Unit means a selected field changed:
 
-- A list of conditions becomes a map keyed by condition type, so `status.conditions.Ready.status` is a path whatever order the controller wrote the list in.
 - `lastTransitionTime`, `lastHeartbeatTime`, `lastUpdateTime`, `lastProbeTime` and `observedGeneration` are left out of every condition.
+- The list is ordered by condition type, whatever order the controller wrote it in.
 
 k8sbot writes only when the result differs from what the Unit holds, at most every 30 seconds per resource, after the object has been quiet for 5 seconds. A restart writes nothing for an object that has not changed. The name is the resource's on its cluster, so an observed Space holds one cluster's resources. Which Unit declares the resource is in the observed Unit's labels, `ObservedSpace` and `ObservedUnit`, beside `ObservedBy`, `ObservedKind` and `ObservedNamespace`, and its annotations name the Space, the Unit and the resource exactly. A kind that another API group has too gets its group after the kind (`cluster.cluster.x-k8s.io.default.prod`) when the shorter name is taken. It is left as it is when its resource is deleted or stops being observed. Secrets are never observed.
 
