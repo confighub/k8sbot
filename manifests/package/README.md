@@ -29,7 +29,7 @@ cub function do --space k8sbot-my-cluster --unit k8sbot \
   set-env k8sbot ARGO_REFRESH_TYPE=normal
 ```
 
-Metrics are the exception: the `metrics` input also sets the `metrics` port and the scrape annotations, which `set-env` leaves alone. Turning metrics off with `set-env k8sbot METRICS_ENABLED=false` leaves Prometheus scraping a port nothing serves, and turning them on that way leaves the pod unscraped. Change the input and render again instead. Likewise, moving the port with `METRICS_ADDR` needs the `metrics` containerPort moved too.
+Metrics are the exception: the `metrics` input also sets the `metrics` port and the scrape annotations, which `set-env` leaves alone. Turning metrics off with `set-env k8sbot METRICS_ENABLED=false` leaves Prometheus scraping a port nothing serves, and turning them on that way leaves the pod unscraped. Change the input by installing again with it instead (`cub package install k8sbot --space <space> --input metrics=false`). Likewise, moving the port with `METRICS_ADDR` needs the `metrics` containerPort moved too.
 
 ## Install
 
@@ -38,27 +38,25 @@ k8sbot needs the following before installing it, set up as under [Setup](../../R
 - its grants on the cluster's Target
 - a Channel that the service account can claim
 
-It needs installer 0.3.0 or later. The key never goes to ConfigHub: put it in the `k8sbot-secrets` Secret in the install namespace yourself, or with your secret store, under the key `CONFIGHUB_AUTH_PRIVATE_KEY`.
+Install it with `cub package install`: cub links the installer, so nothing else needs installing. The key never goes to ConfigHub: put it in the `k8sbot-secrets` Secret in the install namespace yourself, or with your secret store, under the key `CONFIGHUB_AUTH_PRIVATE_KEY`.
 
 ```sh
-installer setup --pull oci://ghcr.io/confighub/packages/k8sbot:0.2.5 \
-  --work-dir k8sbot-my-cluster --namespace k8sbot \
+cub package install k8sbot --space k8sbot-my-cluster --namespace k8sbot \
   --input channel=my-cluster/k8sbot \
   --input target=my-cluster/target
-installer upload --work-dir k8sbot-my-cluster --space k8sbot-my-cluster
 kubectl create namespace k8sbot
 kubectl create secret generic k8sbot-secrets -n k8sbot \
   --from-file=CONFIGHUB_AUTH_PRIVATE_KEY=k8sbot-my-cluster.jwk
 ```
 
-Add `--select flux` or `--select sveltos` for those controllers.
+Add `--select flux` or `--select sveltos` for those controllers. `k8sbot` is the newest release of the package; `k8sbot:vX.Y.Z` is one release. Installing into the Space again, with a newer version or other answers, upgrades the install: what it was given before is read back from the Space.
 
 | Input | Default | Description |
 |---|---|---|
 | `channel` | `confighubplaceholder` | The Channel k8sbot claims, as `<space>/<slug>`. |
 | `target` | `confighubplaceholder` | The Target that stands for the cluster, as `<space>/<slug>`. k8sbot stores the cluster's facts on it. |
 | `confighub_url` | `https://hub.confighub.com` | The ConfigHub URL as the cluster reaches it. |
-| `metrics` | `true` | Whether k8sbot serves Prometheus metrics. `true` adds the `prometheus.io/scrape` and `prometheus.io/path` pod annotations, which only a scrape config that reads `prometheus.io/*` honours (the Prometheus Operator needs a PodMonitor instead); Prometheus scrapes the `metrics` containerPort. `false` sets `METRICS_ENABLED=false` and drops that port and the annotations. Switch metrics with this input and a new render, not `set-env`: see below. |
+| `metrics` | `true` | Whether k8sbot serves Prometheus metrics. `true` adds the `prometheus.io/scrape` and `prometheus.io/path` pod annotations, which only a scrape config that reads `prometheus.io/*` honours (the Prometheus Operator needs a PodMonitor instead); Prometheus scrapes the `metrics` containerPort. `false` sets `METRICS_ENABLED=false` and drops that port and the annotations. Switch metrics with this input, by installing again with it, not with `set-env`: see below. |
 
 To run another image, such as a mirror's copy, pass `--set-image ghcr.io/confighub/k8sbot=<registry>/k8sbot:<tag>`.
 
@@ -67,9 +65,7 @@ To run another image, such as a mirror's copy, pass `--set-image ghcr.io/configh
 Every input is optional, so one install can be the base that each cluster's variant is cloned from. Leave `channel` and `target` unset, and set them in each variant's `k8sbot` Unit, which holds the Deployment:
 
 ```sh
-installer setup --pull oci://ghcr.io/confighub/packages/k8sbot:0.2.5 \
-  --work-dir k8sbot-base --namespace k8sbot
-installer upload --work-dir k8sbot-base --space k8sbot-base
+cub package install k8sbot --space k8sbot-base --namespace k8sbot
 cub variant create --target my-cluster/target my-cluster k8sbot-base
 cub function do --space k8sbot-my-cluster --unit k8sbot \
   set-env k8sbot CONFIGHUB_CHANNEL=my-cluster/k8sbot CONFIGHUB_TARGET=my-cluster/target
