@@ -71,6 +71,11 @@ type config struct {
 	// skipped with a warning rather than failing the bot.
 	ReportLiveStatus bool
 
+	// ObserveFile is the path of the observe file: which fields of which
+	// resource types k8sbot copies into ConfigHub Units, and the Space it
+	// writes them to. Empty, k8sbot observes nothing.
+	ObserveFile string
+
 	// MetricsEnabled turns the Prometheus metrics server on (the default). Set
 	// METRICS_ENABLED=false and k8sbot opens no metrics port and its counters
 	// stay no-ops.
@@ -115,6 +120,7 @@ type envVars struct {
 	ArgoRefreshType  string `env:"ARGO_REFRESH_TYPE" json:"ARGO_REFRESH_TYPE" default:"hard" enum:"hard,normal" description:"Argo CD only: refresh to request. hard re-resolves the source, including an OCI tag's digest."`
 	ArgoApp          string `env:"ARGO_APP" json:"ARGO_APP" description:"Argo CD only: the one Application every event syncs. Unset, the event's Space names the Applications to sync."`
 	ReportLiveStatus string `env:"CONFIGHUB_REPORT_LIVE_STATUS" json:"CONFIGHUB_REPORT_LIVE_STATUS" default:"true" enum:"true,false" description:"Whether k8sbot writes the status of what the controller deployed to each Release's LiveStatus."`
+	ObserveFile      string `env:"OBSERVE_CONFIG_FILE" json:"OBSERVE_CONFIG_FILE" description:"Path of the observe file, a YAML document naming resource types, the fields to copy from each, such as status, and the ConfigHub Space to write them to. When set, with CONFIGHUB_TARGET, k8sbot watches the resources of those types that the Units released to the Target declare, and copies the fields into one Unit per resource. The file is read again every minute. Unset, k8sbot observes nothing."`
 	MetricsEnabled   string `env:"METRICS_ENABLED" json:"METRICS_ENABLED" default:"true" enum:"true,false" description:"Whether k8sbot serves Prometheus metrics. false opens no metrics port."`
 	MetricsAddr      string `env:"METRICS_ADDR" json:"METRICS_ADDR" default:":9090" description:"Address k8sbot serves Prometheus metrics on, at /metrics: sync, unresolved event and live-status report counts."`
 }
@@ -135,6 +141,7 @@ func loadConfig() (config, error) {
 		ArgoRefreshType:  env.ArgoRefreshType,
 		ArgoApp:          env.ArgoApp,
 		ReportLiveStatus: env.ReportLiveStatus != "false",
+		ObserveFile:      strings.TrimSpace(env.ObserveFile),
 		MetricsEnabled:   env.MetricsEnabled != "false",
 		MetricsAddr:      env.MetricsAddr,
 	}
@@ -176,6 +183,12 @@ func loadConfig() (config, error) {
 		}
 	} else {
 		cfg.FluxNamespace = ""
+	}
+
+	// The observe file says which types; the Units released to the Target say
+	// which resources.
+	if cfg.ObserveFile != "" && cfg.Target == "" {
+		return config{}, fmt.Errorf("OBSERVE_CONFIG_FILE is set and CONFIGHUB_TARGET is not: k8sbot observes resources of the units released to its target")
 	}
 
 	var missing []string

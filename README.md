@@ -63,6 +63,40 @@ When `CONFIGHUB_TARGET` names the Target that represents the cluster, k8sbot col
 
 Collecting needs Kubernetes discovery and `list` on CustomResourceDefinitions, StorageClasses and IngressClasses, which the `k8sbot-read` `ClusterRole` grants, and Edit on the Target. The Amazon VPC CNI installs its PolicyEndpoint CRD whether or not it enforces NetworkPolicy, so on a cluster running it k8sbot also gets the `amazon-vpc-cni` ConfigMap in `kube-system`, which the `k8sbot-read` `Role` there grants for that one ConfigMap. Like live-status reporting, it is best-effort: if it fails, k8sbot logs a warning and goes on syncing. It runs once per start, so a cluster upgrade reaches the Target's facts when k8sbot next restarts. The facts describe the cluster k8sbot runs in, which under Sveltos is the management cluster. `cub cluster up` sets `CONFIGHUB_TARGET` to the cluster's Target.
 
+### Observing resources
+
+k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports (the ARN of what it provisioned, a certificate's expiry, a load balancer's address) is readable in ConfigHub: by `cub`, by a filter, and by a Link that feeds a field into other configuration. It is off unless `OBSERVE_CONFIG_FILE` names an observe file. [docs/observing.md](docs/observing.md) is the full description; this is the outline.
+
+The observe file is part of k8sbot's own configuration. It names the Space to write to and has one rule per resource type: the fields to copy, in ConfigHub's path syntax, and optional filters.
+
+```yaml
+space: my-cluster-observed
+observe:
+  - apiVersion: cert-manager.io/v1
+    kind: Certificate
+    paths:
+      - status.notAfter
+      - status.conditions.?type=Ready
+  - apiVersion: v1
+    kind: Service
+    paths:
+      - status.loadBalancer.ingress
+    whereData: spec.type = 'LoadBalancer'
+```
+
+Which resources are observed follows from the configuration in ConfigHub: a rule covers the resources of its type that the Units released to k8sbot's Target declare, narrowed by `where`, a filter on Units, and `whereData`, a filter on what they hold. k8sbot watches each by name on the cluster it runs in, and writes the selected fields to that resource's own Unit in the observed Space, named `<kind>.<namespace>.<name>`, when they change. Secrets are never observed.
+
+The installer package's `observe` component adds the file as an AppConfig/YAML Unit, `k8sbot-observe`, rendered into a ConfigMap that k8sbot mounts, and a `k8sbot-observe` ClusterRole for the access the rules need. It is optional, and `cub cluster up`, `attach` and `k8sbot-install` do not select it. Select it when installing the package:
+
+```sh
+cub package install k8sbot:<version> --space k8sbot-my-cluster --namespace k8sbot \
+  --select argocd --select observe \
+  --input channel=my-cluster/k8sbot \
+  --input target=my-cluster/target
+```
+
+For an install that exists, install into its Space again with `--select <controller> --select observe`; its earlier answers are read back from the Space. As shipped the file names no Space and no rule, and the ClusterRole grants nothing, so nothing is observed until both are edited. Beyond the component, k8sbot needs a Space to write to, with View, ViewChildren, CreateChildren and EditChildren for its service account, and `CONFIGHUB_TARGET`. [Turning it on](docs/observing.md#turning-it-on) has each step.
+
 ### Metrics
 
 k8sbot records its counters with OpenTelemetry and serves them in the Prometheus text format at `/metrics` on `METRICS_ADDR` (`:9090` by default), through the OpenTelemetry Prometheus exporter. Each is labeled with `controller` (the OpenTelemetry instrument name is in parentheses):
@@ -124,6 +158,7 @@ All configuration is via environment variables:
 | `ARGO_REFRESH_TYPE` | no | `hard` (default) or `normal`. |
 | `ARGO_APP` | no | The single Argo CD Application every matching event syncs. If unset, the event's Space slug resolves to every Application whose OCI source names that Space, plus the one named after it. |
 | `CONFIGHUB_REPORT_LIVE_STATUS` | no | `false` to disable live-status reporting. On by default; see [Live-status reporting](#live-status-reporting). Needs Kubernetes access. |
+| `OBSERVE_CONFIG_FILE` | no | Path of the observe file: which fields of which resource types k8sbot copies into ConfigHub Units, and the Space it writes them to. Unset, it observes nothing; see [Observing resources](#observing-resources). Needs `CONFIGHUB_TARGET` and Kubernetes access. |
 | `METRICS_ENABLED` | no | `false` to turn metrics off: k8sbot opens no port. On by default. See [Metrics](#metrics). |
 | `METRICS_ADDR` | no | Address to serve Prometheus metrics on, at `/metrics`. Defaults to `:9090`; changing the port means changing the manifests' `containerPort` too. See [Metrics](#metrics). |
 
@@ -239,7 +274,7 @@ docker build -t ghcr.io/confighub/k8sbot:dev .
 
 Three workflows:
 
-- `.github/workflows/build.yml` builds and pushes **development** images to `ghcr.io/confighub/k8sbot` on pushes to `main` and on PRs (tags `main`, `pr-N`, `sha-…`). No semver, no `:latest`.
+- `.github/workflows/build.yml` builds **development** images on pushes to `main` and on PRs, and pushes them to `ghcr.io/confighub/k8sbot` for `main` (tags `main`, `sha-…`) and for a PR from a branch of this repository that carries the `preview-image` label (tags `pr-N`, `sha-…`), on the labelling and on every push after it. No semver, no `:latest`.
 - `.github/workflows/release.yml` cuts a **release** when you push a `vX.Y.Z` git tag: it builds the semver image (`:vX.Y.Z`, plus `:latest`), with the manifests in it, then publishes the installer package to `oci://ghcr.io/confighub/packages/k8sbot:X.Y.Z`, signed. The manifests and the package name the release they run, so set it first: `scripts/set-version.sh vX.Y.Z`, merge that, then push the tag. `release.yml` fails for a tag they don't name. A manifest or package change ships with the next release.
 - `.github/workflows/package.yml` tests the **installer package** in `manifests/package` with `scripts/test-package.sh`, which you can run locally.
 

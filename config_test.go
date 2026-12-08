@@ -143,3 +143,20 @@ func TestLoadConfigModes(t *testing.T) {
 		}
 	})
 }
+
+// The resources to observe are those of the Units released to the Target, so
+// observing without one is refused.
+func TestLoadConfigObserveFileNeedsTarget(t *testing.T) {
+	t.Setenv("CONFIGHUB_URL", "https://hub.example.com")
+	t.Setenv("CONFIGHUB_AUTH_PRIVATE_KEY", "{}")
+	t.Setenv("CONFIGHUB_CHANNEL", "cluster/k8sbot")
+	t.Setenv("OBSERVE_CONFIG_FILE", "/etc/k8sbot/observe.yaml")
+	t.Setenv("CONFIGHUB_TARGET", "")
+	if _, err := loadConfig(); err == nil {
+		t.Error("OBSERVE_CONFIG_FILE without CONFIGHUB_TARGET was accepted")
+	}
+	t.Setenv("CONFIGHUB_TARGET", "cluster/target")
+	if cfg, err := loadConfig(); err != nil || cfg.ObserveFile != "/etc/k8sbot/observe.yaml" {
+		t.Errorf("cfg = %+v, err = %v", cfg, err)
+	}
+}
