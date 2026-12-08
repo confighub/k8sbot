@@ -92,16 +92,25 @@ func (t observeTarget) String() string {
 var notSlugChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // observedSlug is the slug of the Unit a target is written to, in the observed
-// Space: <space>-<unit>-<kind>-<name>, lowercased. The observed Space takes
-// resources from every deployment Space, and a Unit can hold several, so all
-// four parts are needed. One too long for a slug ends in a hash of the whole.
-func (t observeTarget) observedSlug() string {
-	parts := []string{t.SpaceSlug, t.UnitSlug, t.Kind}
+// Space: <kind>.<namespace>.<name>, lowercased, without the namespace for a
+// cluster-scoped resource. That names a resource on one cluster, which is what
+// an observed Space holds; the Unit that declares it is in the observed Unit's
+// labels. withGroup adds the API group after the kind, for a kind another group
+// has too. One too long for a slug ends in a hash of the whole.
+func (t observeTarget) observedSlug(withGroup bool) string {
+	parts := []string{t.Kind}
+	if withGroup {
+		if group := schema.FromAPIVersionAndKind(t.APIVersion, t.Kind).Group; group != "" {
+			parts = append(parts, group)
+		} else {
+			parts = append(parts, "core")
+		}
+	}
 	if t.Namespace != "" {
 		parts = append(parts, t.Namespace)
 	}
 	parts = append(parts, t.Name)
-	slug := strings.Trim(notSlugChars.ReplaceAllString(strings.ToLower(strings.Join(parts, "-")), "-"), "-._")
+	slug := strings.Trim(notSlugChars.ReplaceAllString(strings.ToLower(strings.Join(parts, ".")), "-"), "-._")
 	if len(slug) <= slugMaxLength {
 		return slug
 	}
@@ -109,6 +118,17 @@ func (t observeTarget) observedSlug() string {
 	suffix := hex.EncodeToString(sum[:4])
 	return strings.TrimRight(slug[:slugMaxLength-len(suffix)-1], "-._") + "-" + suffix
 }
+
+// observedResource names a target's resource, type and all, in the annotation
+// that says which resource an observed Unit mirrors.
+func (t observeTarget) observedResource() string {
+	if t.Namespace != "" {
+		return t.APIVersion + "/" + t.Kind + " " + t.Namespace + "/" + t.Name
+	}
+	return t.APIVersion + "/" + t.Kind + " " + t.Name
+}
+
+const observedResourceAnnotation = "confighub.com/observed-resource"
 
 // observeHub is what the observer asks of ConfigHub. hubObserver is the real
 // one.
@@ -193,6 +213,7 @@ type observeSource struct {
 // observedWrite is the last write of one observed Unit.
 type observedWrite struct {
 	unitID    uuid.UUID
+	slug      string
 	signature string
 	at        time.Time
 }
@@ -589,14 +610,23 @@ func (o *observer) report(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	slug := target.observedSlug()
+	slug := last.slug
 	unitID := last.unitID
 	if unitID == uuid.Nil {
 		// The first sight of this object since k8sbot started: the Unit may be
 		// there already, holding what an earlier run wrote.
+		slug = target.observedSlug(false)
 		unit, err := o.hub.findUnit(ctx, spaceID, slug)
 		if err != nil {
 			return fmt.Errorf("find the observed unit %s/%s: %w", o.observedSpace, slug, err)
+		}
+		if unit != nil && unit.Annotations[observedResourceAnnotation] != target.observedResource() {
+			// The slug is taken by another resource: a kind of the same name in
+			// another API group. This one's Unit carries its group.
+			slug = target.observedSlug(true)
+			if unit, err = o.hub.findUnit(ctx, spaceID, slug); err != nil {
+				return fmt.Errorf("find the observed unit %s/%s: %w", o.observedSpace, slug, err)
+			}
 		}
 		if unit == nil {
 			unit, err = o.hub.createUnit(ctx, spaceID, observedUnit(target, slug))
@@ -610,7 +640,7 @@ func (o *observer) report(ctx context.Context, key string) error {
 				return fmt.Errorf("read the observed unit %s/%s: %w", o.observedSpace, slug, err)
 			}
 			if bytes.Equal(existing, data) {
-				o.written[key] = observedWrite{unitID: unit.UnitID, signature: signature}
+				o.written[key] = observedWrite{unitID: unit.UnitID, slug: slug, signature: signature}
 				return nil
 			}
 		}
@@ -623,7 +653,7 @@ func (o *observer) report(ctx context.Context, key string) error {
 		o.written[key] = observedWrite{}
 		return fmt.Errorf("write the observed unit %s/%s: %w", o.observedSpace, slug, err)
 	}
-	o.written[key] = observedWrite{unitID: unitID, signature: signature, at: time.Now()}
+	o.written[key] = observedWrite{unitID: unitID, slug: slug, signature: signature, at: time.Now()}
 	log.Printf("[INFO] k8sbot: observe: wrote %s/%s from %s", o.observedSpace, slug, target)
 	return nil
 }
@@ -674,26 +704,26 @@ func (o *observer) resolveObservedSpace(ctx context.Context) (uuid.UUID, error) 
 }
 
 // observedUnit is the Unit k8sbot creates for a target. Its labels find the
-// observed Units of a Space, a Unit or a kind without reading data, and its
-// annotations name what it mirrors exactly.
+// observed Units of a Space, a Unit, a kind or a namespace without reading
+// data, and its annotations name what it mirrors exactly.
 func observedUnit(target observeTarget, slug string) goclientnew.Unit {
-	resource := target.APIVersion + "/" + target.Kind + " " + target.Name
+	labels := map[string]string{
+		"ObservedBy":    "k8sbot",
+		"ObservedSpace": target.SpaceSlug,
+		"ObservedUnit":  target.UnitSlug,
+		"ObservedKind":  target.Kind,
+	}
 	if target.Namespace != "" {
-		resource = target.APIVersion + "/" + target.Kind + " " + target.Namespace + "/" + target.Name
+		labels["ObservedNamespace"] = target.Namespace
 	}
 	return goclientnew.Unit{
 		Slug:          slug,
 		ToolchainType: observedToolchain,
-		Labels: map[string]string{
-			"ObservedBy":    "k8sbot",
-			"ObservedSpace": target.SpaceSlug,
-			"ObservedUnit":  target.UnitSlug,
-			"ObservedKind":  target.Kind,
-		},
+		Labels:        labels,
 		Annotations: map[string]string{
 			"confighub.com/observed-space-id": target.SpaceID.String(),
 			"confighub.com/observed-unit-id":  target.UnitID.String(),
-			"confighub.com/observed-resource": resource,
+			observedResourceAnnotation:        target.observedResource(),
 		},
 		LastChangeDescription: "k8sbot created the observed unit for " + target.String(),
 	}

@@ -298,20 +298,56 @@ func TestObservePlan(t *testing.T) {
 	if got.Kind != "XCluster" || got.Name != "team-a" || got.UnitID != cluster.UnitID || got.SpaceSlug != "dev" || len(got.Paths) != 2 {
 		t.Errorf("target = %+v", got)
 	}
-	if slug := got.observedSlug(); slug != "dev-cluster-xcluster-team-a" {
+	if slug := got.observedSlug(false); slug != "xcluster.team-a" {
 		t.Errorf("observed slug = %q", slug)
 	}
 }
 
-func TestObservedSlugLength(t *testing.T) {
-	target := observeTarget{SpaceSlug: strings.Repeat("s", 80), UnitSlug: strings.Repeat("u", 80), Kind: "XCluster", Name: "team-a"}
-	other := target
-	other.Name = "team-b"
-	if len(target.observedSlug()) > slugMaxLength {
-		t.Errorf("slug is %d characters", len(target.observedSlug()))
+func TestObservedSlug(t *testing.T) {
+	namespaced := observeTarget{APIVersion: "cert-manager.io/v1", Kind: "Certificate", Namespace: "traefik", Name: "int-wildcard"}
+	if got := namespaced.observedSlug(false); got != "certificate.traefik.int-wildcard" {
+		t.Errorf("slug = %q", got)
 	}
-	if target.observedSlug() == other.observedSlug() {
+	if got := namespaced.observedSlug(true); got != "certificate.cert-manager.io.traefik.int-wildcard" {
+		t.Errorf("slug with its group = %q", got)
+	}
+	core := observeTarget{APIVersion: "v1", Kind: "Service", Namespace: "web", Name: "api"}
+	if got := core.observedSlug(true); got != "service.core.web.api" {
+		t.Errorf("slug of a core kind with its group = %q", got)
+	}
+
+	long := observeTarget{Kind: "XCluster", Namespace: strings.Repeat("n", 63), Name: strings.Repeat("a", 100)}
+	other := long
+	other.Name = strings.Repeat("a", 99) + "b"
+	if len(long.observedSlug(false)) > slugMaxLength {
+		t.Errorf("slug is %d characters", len(long.observedSlug(false)))
+	}
+	if long.observedSlug(false) == other.observedSlug(false) {
 		t.Error("two resources share a shortened slug")
+	}
+}
+
+// A kind of the same name in another API group has taken the slug: this one's
+// Unit carries its group, and the other's is left alone.
+func TestObserveSlugTakenByAnotherGroup(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.setFile(t, observeUnitData)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	taken := hub.put("observed", "xcluster.team-a", "other: data\n",
+		map[string]string{observedResourceAnnotation: "other.example.com/v1/XCluster team-a"})
+	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go o.runWorker(ctx)
+	defer o.queue.ShutDown()
+	o.refresh(ctx)
+
+	waitFor(t, "the write", func() bool { return hub.writeCount() == 1 })
+	if unit, _ := hub.observed("xcluster.platform.example.com.team-a"); unit == nil {
+		t.Error("no observed unit carrying the group was created")
+	}
+	if _, data := hub.observed("xcluster.team-a"); data != "other: data\n" || taken == nil {
+		t.Errorf("the other resource's unit was written: %q", data)
 	}
 }
 
@@ -332,11 +368,11 @@ func TestObserveWritesChanges(t *testing.T) {
 	o.refresh(ctx)
 
 	waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
-	unit, data := hub.observed("dev-cluster-xcluster-team-a")
+	unit, data := hub.observed("xcluster.team-a")
 	if unit == nil {
 		t.Fatal("no observed unit was created")
 	}
-	if unit.ToolchainType != observedToolchain || unit.Labels["ObservedUnit"] != "cluster" ||
+	if unit.ToolchainType != observedToolchain || unit.Labels["ObservedUnit"] != "cluster" || unit.Labels["ObservedSpace"] != "dev" ||
 		unit.Annotations["confighub.com/observed-unit-id"] != cluster.UnitID.String() {
 		t.Errorf("observed unit = %+v", unit)
 	}
@@ -370,7 +406,7 @@ status:
 		t.Fatal(err)
 	}
 	waitFor(t, "the write of the change", func() bool {
-		_, data := hub.observed("dev-cluster-xcluster-team-a")
+		_, data := hub.observed("xcluster.team-a")
 		return strings.Contains(data, `status: "True"`)
 	})
 	time.Sleep(100 * time.Millisecond)
