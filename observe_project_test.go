@@ -4,6 +4,7 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -225,5 +226,29 @@ observe:
 		if _, err := parseObserveSpec([]byte(data)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// An observed Unit is AppConfig/YAML, named by its configHub section. Its type
+// is the resource's with /status after it, so nothing that selects Units by the
+// resource's own type takes it for the Unit that declares the resource.
+func TestWithObservedSchema(t *testing.T) {
+	namespaced := withObservedSchema(map[string]any{
+		"apiVersion": "autoscaling.k8s.io/v1", "kind": "VerticalPodAutoscaler",
+		"metadata": map[string]any{"name": "frontend", "namespace": "shop"},
+	})
+	want := map[string]any{"configSchema": "autoscaling.k8s.io/v1/VerticalPodAutoscaler/status", "configName": "shop/frontend"}
+	if got := namespaced["configHub"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("namespaced: got %v, want %v", got, want)
+	}
+	clusterScoped := withObservedSchema(map[string]any{
+		"apiVersion": "v1", "kind": "Node", "metadata": map[string]any{"name": "node-1"},
+	})
+	want = map[string]any{"configSchema": "v1/Node/status", "configName": "/node-1"}
+	if got := clusterScoped["configHub"]; !reflect.DeepEqual(got, want) {
+		t.Errorf("cluster-scoped: got %v, want %v", got, want)
+	}
+	if _, ok := withObservedSchema(map[string]any{"kind": "Node"})["configHub"]; ok {
+		t.Error("an object with no apiVersion or name was given a configHub section")
 	}
 }

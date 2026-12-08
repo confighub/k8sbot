@@ -119,6 +119,31 @@ func cleanPath(path string) string {
 	return strings.TrimLeft(strings.TrimSpace(path), ".")
 }
 
+// withObservedSchema adds the configHub section an AppConfig/YAML Unit names
+// its contents by. ConfigHub reads the Unit's resource type from
+// configHub.configSchema and its name from configHub.configName. The type is
+// the observed resource's own with /status after it, as
+// autoscaling.k8s.io/v1/VerticalPodAutoscaler/status, so that what selects
+// Units by the resource's type -- a Trigger, a where on ResourceType --
+// does not take the observed Unit for the one that declares the resource. The
+// name is <namespace>/<name>, as ConfigHub names a Kubernetes resource:
+// /<name> for a cluster-scoped one.
+func withObservedSchema(observed map[string]any) map[string]any {
+	apiVersion, _ := observed["apiVersion"].(string)
+	kind, _ := observed["kind"].(string)
+	metadata, _ := observed["metadata"].(map[string]any)
+	name, _ := metadata["name"].(string)
+	namespace, _ := metadata["namespace"].(string)
+	if apiVersion == "" || kind == "" || name == "" {
+		return observed
+	}
+	observed["configHub"] = map[string]any{
+		"configSchema": apiVersion + "/" + kind + "/status",
+		"configName":   namespace + "/" + name,
+	}
+	return observed
+}
+
 // projectObserved returns what k8sbot records of a live object: its identity
 // (apiVersion, kind, metadata.name, metadata.namespace) and the value at each
 // of paths, at the same place in the document. A path the object does not
@@ -326,7 +351,27 @@ func isConditions(list []any) bool {
 }
 
 // encodeObserved renders a projection as YAML. Keys are sorted, so the same
-// projection always renders the same bytes.
+// projection always renders the same bytes, except that the configHub section
+// comes first, where a reader looks for what the Unit holds. It is rendered on
+// its own and the rest after it: two mappings one after the other are one.
 func encodeObserved(projection map[string]any) ([]byte, error) {
-	return yaml.Marshal(projection)
+	section, ok := projection["configHub"]
+	if !ok {
+		return yaml.Marshal(projection)
+	}
+	head, err := yaml.Marshal(map[string]any{"configHub": section})
+	if err != nil {
+		return nil, err
+	}
+	rest := make(map[string]any, len(projection)-1)
+	for key, value := range projection {
+		if key != "configHub" {
+			rest[key] = value
+		}
+	}
+	body, err := yaml.Marshal(rest)
+	if err != nil {
+		return nil, err
+	}
+	return append(head, body...), nil
 }

@@ -207,7 +207,7 @@ Each observed resource has its own Unit in the observed Space.
 
 **Its name** is `<kind>.<namespace>.<name>` in lower case: `certificate.traefik.int-wildcard`, or `nodepool.general` for a cluster-scoped resource. When a kind of the same name in another API group has taken that name, the Unit gets its group after the kind: `cluster.cluster.x-k8s.io.default.prod`. A resource keeps its Unit when its `apiVersion` moves to another version of the same group. If both names are taken by other resources, the resource is not written and k8sbot says so in its log.
 
-**Its data** is AppConfig/YAML, so it is in no Release: the resource's `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the selected fields at the place they have in the resource.
+**Its data** is AppConfig/YAML, so it is in no Release: the resource's `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, the selected fields at the place they have in the resource, and a `configHub` section, which is how ConfigHub names an AppConfig/YAML Unit's contents. Its `configSchema`, the Unit's resource type, is the resource's type with `/status` after it, as `v1/Service/status`, so a Trigger or a `where` that selects Units by the resource's own type, `v1/Service`, does not take the observed Unit for the one that declares the resource. Its `configName`, the resource name, is `<namespace>/<name>`, as ConfigHub names a Kubernetes resource, and `/<name>` for a cluster-scoped one.
 
 For a Service with
 
@@ -223,6 +223,9 @@ status:
 and the path `status.loadBalancer.ingress.?ipMode=VIP.ip`, the Unit holds
 
 ```yaml
+configHub:
+  configName: traefik/traefik-private
+  configSchema: v1/Service/status
 apiVersion: v1
 kind: Service
 metadata:

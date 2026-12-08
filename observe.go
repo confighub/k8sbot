@@ -180,7 +180,8 @@ type observeHub interface {
 //
 // Each observed resource is written to its own Unit in the Space the file names: the
 // resource's identity and the selected fields, in the resource's own shape, as
-// AppConfig/YAML. k8sbot writes there and only reads the deployment Spaces. A
+// AppConfig/YAML, with the configHub section that names its type and name
+// (withObservedSchema). k8sbot writes there and only reads the deployment Spaces. A
 // write happens only when the selected fields changed, so a Revision of an
 // observed Unit is a change of what was observed. An observed Unit is left as
 // it is when its resource is deleted or no longer observed.
@@ -634,7 +635,7 @@ func (o *observer) report(ctx context.Context, key string) error {
 		return nil
 	}
 
-	data, err := encodeObserved(projectObserved(object.Object, target.Paths))
+	data, err := encodeObserved(withObservedSchema(projectObserved(object.Object, target.Paths)))
 	if err != nil {
 		return fmt.Errorf("encode %s: %w", target, err)
 	}

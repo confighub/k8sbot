@@ -385,7 +385,10 @@ func TestObserveWritesChanges(t *testing.T) {
 		unit.Annotations["confighub.com/observed-unit-id"] != cluster.UnitID.String() {
 		t.Errorf("observed unit = %+v", unit)
 	}
-	want := `apiVersion: platform.example.com/v1alpha1
+	want := `configHub:
+  configName: /team-a
+  configSchema: platform.example.com/v1alpha1/XCluster/status
+apiVersion: platform.example.com/v1alpha1
 kind: XCluster
 metadata:
   name: team-a
