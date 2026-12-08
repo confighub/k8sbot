@@ -138,19 +138,17 @@ observe:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rule, ok := spec.rule("platform.example.com/v1alpha1", "XCluster"); !ok || len(rule.Paths) != 2 {
-		t.Errorf("rule = %+v, %v", rule, ok)
-	}
-	if _, ok := spec.rule("apps/v1", "Deployment"); ok {
-		t.Error("a type with no rule matched")
+	if len(spec.Observe) != 1 || spec.Observe[0].Kind != "XCluster" || len(spec.Observe[0].Paths) != 2 || spec.Observe[0].Where != "" {
+		t.Errorf("spec = %+v", spec)
 	}
 
 	for name, data := range map[string]string{
-		"no kind":       "observe:\n  - apiVersion: v1\n    paths: [status]\n",
-		"no paths":      "observe:\n  - apiVersion: v1\n    kind: Pod\n",
-		"empty path":    "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: ['.']\n",
-		"a Secret":      "observe:\n  - apiVersion: v1\n    kind: Secret\n    paths: [data]\n",
-		"unknown field": "observe:\n  - apiVersion: v1\n    kind: Pod\n    path: [status]\n",
+		"no kind":              "observe:\n  - apiVersion: v1\n    paths: [status]\n",
+		"no paths":             "observe:\n  - apiVersion: v1\n    kind: Pod\n",
+		"empty path":           "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: ['.']\n",
+		"a Secret":             "observe:\n  - apiVersion: v1\n    kind: Secret\n    paths: [data]\n",
+		"two rules for a type": "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: [status]\n  - apiVersion: v1\n    kind: Pod\n    paths: [spec]\n",
+		"unknown field":        "observe:\n  - apiVersion: v1\n    kind: Pod\n    path: [status]\n",
 	} {
 		if _, err := parseObserveSpec([]byte(data)); err == nil {
 			t.Errorf("%s: accepted", name)

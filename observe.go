@@ -39,9 +39,9 @@ import (
 )
 
 const (
-	// observeAnnotation is the annotation of a ConfigHub Unit (the Unit's own,
-	// not one in its data) that asks for its resources to be observed. Its value
-	// is the slug of the observe Unit in the same Space, which says what to copy.
+	// observeAnnotation is the annotation of the Target that turns observing on
+	// for its cluster. Its value is the slug of the observe Unit, in the Target's
+	// Space, which says what to copy.
 	observeAnnotation = "confighub.com/observe"
 	// observedToolchain is the toolchain of the Units k8sbot writes: plain YAML
 	// that ConfigHub consumes itself, so they are in no Release.
@@ -116,9 +116,11 @@ func (t observeTarget) observedSlug() string {
 // observeHub is what the observer asks of ConfigHub. hubObserver is the real
 // one.
 type observeHub interface {
-	// observingUnits lists the Units that carry observeAnnotation, among those
-	// k8sbot's identity can view.
-	observingUnits(ctx context.Context) ([]goclientnew.Unit, error)
+	// target reads the Target k8sbot runs for.
+	target(ctx context.Context) (observedTarget, error)
+	// ruleUnits lists the Units released to the Target that hold a resource of
+	// the rule's type and match the rule's where, if it has one.
+	ruleUnits(ctx context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error)
 	// findUnit returns the Unit of that slug in the Space, or nil.
 	findUnit(ctx context.Context, spaceID uuid.UUID, slug string) (*goclientnew.Unit, error)
 	unitData(ctx context.Context, spaceID, unitID uuid.UUID) ([]byte, error)
@@ -127,14 +129,26 @@ type observeHub interface {
 	writeUnitData(ctx context.Context, spaceID, unitID uuid.UUID, data []byte, description string) error
 }
 
+// observedTarget is what the observer reads of the Target.
+type observedTarget struct {
+	ID, SpaceID uuid.UUID
+	Name        string // as space/slug, for the log
+	// ObserveUnit is the value of observeAnnotation: empty when the Target does
+	// not ask for observing.
+	ObserveUnit string
+}
+
 // observer copies selected fields of live resources, typically their status,
 // into ConfigHub Units.
 //
-// What it observes is decided in ConfigHub, beside the configuration. A Unit
-// whose observeAnnotation names an observe Unit in its Space has each of its
-// resources of a type the observe Unit lists watched, by name, on the cluster
-// k8sbot runs in. Nothing else is watched: no type k8sbot was not asked for, and
-// no object no Unit declares.
+// What it observes is decided in ConfigHub, on the Target of the cluster. The
+// Target's observeAnnotation names an observe Unit in the Target's Space, which
+// lists resource types, the fields to copy from each, and optionally a filter
+// on Units. Every resource of a listed type that a Unit released to the Target
+// declares, in a Unit the filter matches, is watched, by name, on the cluster
+// k8sbot runs in. Nothing else is watched: no type the observe Unit does not
+// list, and no object no Unit declares. k8sbot reads all of it with the grants
+// it has on the Target, and View on the one observe Unit.
 //
 // Each observed resource is written to its own Unit in the observed Space: the
 // resource's identity and the selected fields, in the resource's own shape, as
@@ -211,7 +225,7 @@ func newObserver(cfg config, hub *cubapi.Client) (*observer, error) {
 		return nil, err
 	}
 	mapper := restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(disco))
-	return buildObserver(hubObserver{client: hub}, dyn, mapper, cfg.ObservedSpace), nil
+	return buildObserver(hubObserver{client: hub, targetRef: cfg.Target}, dyn, mapper, cfg.ObservedSpace), nil
 }
 
 func buildObserver(hub observeHub, dyn dynamic.Interface, mapper meta.RESTMapper, observedSpace string) *observer {
@@ -294,73 +308,79 @@ func (o *observer) warnOnce(seen map[string]bool, subject, format string, args .
 	log.Printf("[WARN] k8sbot: observe: %s: %s", subject, message)
 }
 
-// plan reads the observing Units and returns the resources to observe, in a
-// stable order. A Unit whose observe Unit is missing or malformed is skipped
-// with a warning; an error means ConfigHub could not be asked at all.
+// plan reads the Target's observe Unit and returns the resources to observe, in
+// a stable order. A Target that asks for nothing, or whose observe Unit is
+// missing or malformed, gives none, with a warning; an error means ConfigHub
+// could not be asked at all.
 func (o *observer) plan(ctx context.Context) ([]observeTarget, error) {
-	units, err := o.hub.observingUnits(ctx)
+	target, err := o.hub.target(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("list the units with the %s annotation: %w", observeAnnotation, err)
+		return nil, fmt.Errorf("read the target: %w", err)
 	}
-	sort.Slice(units, func(i, j int) bool {
-		if units[i].SpaceSlug != units[j].SpaceSlug {
-			return units[i].SpaceSlug < units[j].SpaceSlug
-		}
-		return units[i].Slug < units[j].Slug
-	})
-
 	seenWarnings := map[string]bool{}
 	seenSources := map[uuid.UUID]bool{}
-	// One lookup of each observe Unit per plan: many Units name the same one.
-	type specKey struct {
-		spaceID uuid.UUID
-		slug    string
+	finish := func(targets []observeTarget) ([]observeTarget, error) {
+		o.warned = seenWarnings
+		for id := range o.sources {
+			if !seenSources[id] {
+				delete(o.sources, id)
+			}
+		}
+		return targets, nil
 	}
-	specs := map[specKey]*observeSpec{}
+
+	if target.ObserveUnit == "" {
+		o.warnOnce(seenWarnings, "target "+target.Name, "has no %s annotation naming an observe unit; nothing is observed", observeAnnotation)
+		return finish(nil)
+	}
+	spec, err := o.loadSpec(ctx, target.SpaceID, target.ObserveUnit, seenSources)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		o.warnOnce(seenWarnings, "observe unit "+target.ObserveUnit+" of target "+target.Name, "%v", err)
+		return finish(nil)
+	}
 
 	var targets []observeTarget
-	for _, unit := range units {
-		subject := unit.SpaceSlug + "/" + unit.Slug
-		specSlug := strings.TrimSpace(unit.Annotations[observeAnnotation])
-		if specSlug == "" {
-			continue
-		}
-		key := specKey{unit.SpaceID, specSlug}
-		spec, looked := specs[key]
-		if !looked {
-			spec, err = o.loadSpec(ctx, unit.SpaceID, specSlug, seenSources)
-			if err != nil {
-				if ctx.Err() != nil {
-					return nil, ctx.Err()
-				}
-				o.warnOnce(seenWarnings, unit.SpaceSlug+"/"+specSlug, "%v", err)
-			}
-			specs[key] = spec
-		}
-		if spec == nil {
-			continue
-		}
-
-		resources, err := o.loadResources(ctx, unit, seenSources)
+	for _, rule := range spec.Observe {
+		units, err := o.hub.ruleUnits(ctx, target.ID, rule)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			o.warnOnce(seenWarnings, subject, "%v", err)
+			// A where ConfigHub refuses is the rule's fault, and the other rules
+			// still stand. An outage fails the Target read above first.
+			o.warnOnce(seenWarnings, "rule for "+rule.APIVersion+" "+rule.Kind, "listing its units failed: %v", err)
 			continue
 		}
-		for _, resource := range resources {
-			rule, ok := spec.rule(resource.APIVersion, resource.Kind)
-			if !ok {
+		sort.Slice(units, func(i, j int) bool {
+			if units[i].SpaceSlug != units[j].SpaceSlug {
+				return units[i].SpaceSlug < units[j].SpaceSlug
+			}
+			return units[i].Slug < units[j].Slug
+		})
+		for _, unit := range units {
+			resources, err := o.loadResources(ctx, unit, seenSources)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				o.warnOnce(seenWarnings, unit.SpaceSlug+"/"+unit.Slug, "%v", err)
 				continue
 			}
-			targets = append(targets, observeTarget{
-				APIVersion: resource.APIVersion, Kind: resource.Kind,
-				Namespace: resource.Namespace, Name: resource.Name,
-				Paths:   rule.Paths,
-				SpaceID: unit.SpaceID, UnitID: unit.UnitID,
-				SpaceSlug: unit.SpaceSlug, UnitSlug: unit.Slug,
-			})
+			for _, resource := range resources {
+				if resource.APIVersion != rule.APIVersion || resource.Kind != rule.Kind {
+					continue
+				}
+				targets = append(targets, observeTarget{
+					APIVersion: resource.APIVersion, Kind: resource.Kind,
+					Namespace: resource.Namespace, Name: resource.Name,
+					Paths:   rule.Paths,
+					SpaceID: unit.SpaceID, UnitID: unit.UnitID,
+					SpaceSlug: unit.SpaceSlug, UnitSlug: unit.Slug,
+				})
+			}
 		}
 	}
 
@@ -370,14 +390,7 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, error) {
 		}
 		targets = targets[:observeMaxResources]
 	}
-
-	o.warned = seenWarnings
-	for id := range o.sources {
-		if !seenSources[id] {
-			delete(o.sources, id)
-		}
-	}
-	return targets, nil
+	return finish(targets)
 }
 
 // loadSpec reads the observe Unit of that slug. It returns nil with an error
@@ -388,7 +401,7 @@ func (o *observer) loadSpec(ctx context.Context, spaceID uuid.UUID, slug string,
 		return nil, fmt.Errorf("find the observe unit: %w", err)
 	}
 	if unit == nil {
-		return nil, fmt.Errorf("no such unit, though a %s annotation in its space names it", observeAnnotation)
+		return nil, fmt.Errorf("no such unit in the target's space, or k8sbot's identity cannot view it")
 	}
 	seen[unit.UnitID] = true
 	if cached, ok := o.sources[unit.UnitID]; ok && cached.dataHash == unit.DataHash && unit.DataHash != "" {
@@ -712,14 +725,31 @@ func observedUnit(target observeTarget, slug string) goclientnew.Unit {
 
 // hubObserver is observeHub on the ConfigHub API, as k8sbot's identity.
 type hubObserver struct {
-	client *cubapi.Client
+	client    *cubapi.Client
+	targetRef string
 }
 
-func (h hubObserver) observingUnits(ctx context.Context) ([]goclientnew.Unit, error) {
-	// ? asks whether the key is there. A comparison would not do: != '' is true
-	// of a Unit that has no such annotation.
-	where := cubapi.NewWhere(fmt.Sprintf("Annotations ? '%s'", observeAnnotation))
-	listed, err := cubapi.ListUnits(ctx, h.client, where, cubapi.ListOpts{Include: "SpaceID"})
+func (h hubObserver) target(ctx context.Context) (observedTarget, error) {
+	target, err := resolveTarget(ctx, h.client, cubapi.ParseRef(h.targetRef))
+	if err != nil {
+		return observedTarget{}, err
+	}
+	return observedTarget{
+		ID: target.TargetID, SpaceID: target.SpaceID, Name: h.targetRef,
+		ObserveUnit: strings.TrimSpace(target.Annotations[observeAnnotation]),
+	}, nil
+}
+
+func (h hubObserver) ruleUnits(ctx context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error) {
+	// TargetID is the Target a Unit is released to, so this is the Units k8sbot
+	// can view by its grants on the Target, and no others it may happen to see.
+	where := cubapi.NewWhere(fmt.Sprintf("TargetID = '%s'", targetID))
+	if rule.Where != "" {
+		where = where.And("(" + rule.Where + ")")
+	}
+	resourceType := rule.APIVersion + "/" + rule.Kind
+	listed, err := cubapi.ListUnits(ctx, h.client, where, cubapi.ListOpts{Include: "SpaceID"},
+		func(params *goclientnew.ListAllUnitsParams) { params.ResourceType = &resourceType })
 	if err != nil {
 		return nil, err
 	}

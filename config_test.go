@@ -143,3 +143,19 @@ func TestLoadConfigModes(t *testing.T) {
 		}
 	})
 }
+
+// What to observe is read from the Target, so observing without one is refused.
+func TestLoadConfigObservedSpaceNeedsTarget(t *testing.T) {
+	t.Setenv("CONFIGHUB_URL", "https://hub.example.com")
+	t.Setenv("CONFIGHUB_AUTH_PRIVATE_KEY", "{}")
+	t.Setenv("CONFIGHUB_CHANNEL", "cluster/k8sbot")
+	t.Setenv("CONFIGHUB_OBSERVED_SPACE", "cluster-observed")
+	t.Setenv("CONFIGHUB_TARGET", "")
+	if _, err := loadConfig(); err == nil {
+		t.Error("CONFIGHUB_OBSERVED_SPACE without CONFIGHUB_TARGET was accepted")
+	}
+	t.Setenv("CONFIGHUB_TARGET", "cluster/target")
+	if cfg, err := loadConfig(); err != nil || cfg.ObservedSpace != "cluster-observed" {
+		t.Errorf("cfg = %+v, err = %v", cfg, err)
+	}
+}

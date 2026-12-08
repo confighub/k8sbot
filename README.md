@@ -65,24 +65,32 @@ Collecting needs Kubernetes discovery and `list` on CustomResourceDefinitions, S
 
 ### Observing resources
 
-k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports is readable in ConfigHub: by `cub`, by a filter such as `--where-data`, and by a Link that feeds a field into other configuration. It is off until `CONFIGHUB_OBSERVED_SPACE` names the Space to write to.
+k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports is readable in ConfigHub: by `cub`, by a filter such as `--where-data`, and by a Link that feeds a field into other configuration. It is off until `CONFIGHUB_OBSERVED_SPACE` names the Space to write to, and it needs `CONFIGHUB_TARGET`.
 
-What is observed is decided in ConfigHub, beside the configuration, in two parts:
+What is observed is decided in ConfigHub, on the cluster's Target:
 
-- An **observe Unit** says which fields to copy, for each resource type. It is an AppConfig/YAML Unit in the same Space as the Units it serves, so it is in no Release and clones with a variant:
+- An **observe Unit** in the Target's Space says which resource types to observe and which fields to copy from each. It is an AppConfig/YAML Unit, so it is in no Release:
 
   ```yaml
   observe:
+    - apiVersion: cert-manager.io/v1
+      kind: Certificate
+      paths:
+        - status.notAfter
+        - status.conditions
     - apiVersion: platform.example.com/v1alpha1
       kind: XCluster
       paths:
         - status.atProvider
         - status.conditions
+      where: Annotations ? 'confighub.com/observe'
   ```
 
-- The annotation **`confighub.com/observe`** on a Unit (the Unit's own annotation, not one in its data) names the observe Unit by slug: `cub unit update --patch --space dev cluster --annotation confighub.com/observe=status-fields`. Every resource in that Unit of a type the observe Unit lists is observed. Resources of other types, and Units without the annotation, are not.
+- The annotation **`confighub.com/observe`** on the Target names the observe Unit by slug: `cub target update --patch --space my-cluster target --annotation confighub.com/observe=observe`. A Target without it has nothing observed.
 
-k8sbot asks ConfigHub for the annotated Units it can view every minute and after every event it receives, and keeps one watch per observed resource, by name, on the cluster it runs in. It watches no type it was not asked for and no object no Unit declares, and at most 500 resources; the rest are named in its log. A namespaced resource declared without a namespace is watched by name in every namespace. A live object stamped (`confighub.com/origin`) as coming from another Unit is not taken for the Unit's.
+A rule covers every resource of its type in the Units released to the Target. Its optional `where` is a ConfigHub filter on Units and narrows the rule to the Units it matches: by a label (`Labels.Tier = 'edge'`), by the presence of an annotation as above, or by Space (`Space.Slug LIKE 'prod-%'`). There is one rule per type.
+
+k8sbot reads the Target and its observe Unit every minute and after every event it receives, and keeps one watch per observed resource, by name, on the cluster it runs in. It watches no type the observe Unit does not list and no object no Unit declares, and at most 500 resources; the rest are named in its log. A namespaced resource declared without a namespace is watched by name in every namespace. A live object stamped (`confighub.com/origin`) as coming from another Unit is not taken for the Unit's.
 
 Each observed resource is written to its own Unit in the observed Space, named `<space>-<unit>-<kind>-<name>`, as AppConfig/YAML: `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the value at each path, where the resource has it. A path is dotted map keys (`status.atProvider`); it does not index a list. Two things are changed on the way, so that a Revision of an observed Unit means a selected field changed:
 
@@ -93,9 +101,11 @@ k8sbot writes only when the result differs from what the Unit holds, at most eve
 
 It needs, and neither `cub cluster up` nor the manifests grant:
 
-- In ConfigHub: View and ViewChildren on the Spaces holding the annotated Units, and View, ViewChildren, CreateChildren and EditChildren on the observed Space. Keeping the observed Units in a Space of their own means k8sbot needs no write access beside the configuration.
+- In ConfigHub: View on the observe Unit, and View, ViewChildren, CreateChildren and EditChildren on the observed Space. The Units to observe it reads with the grants it already has on the Target, which do not reach a Unit that is in no Release, hence the grant on the observe Unit. Keeping the observed Units in a Space of their own means k8sbot needs no write access beside the configuration.
 
   ```sh
+  cub unit update --patch --space my-cluster observe \
+    --permission View:serviceaccount:k8sbot-my-cluster
   cub space create my-cluster-observed
   cub space update --patch my-cluster-observed \
     --permission View:serviceaccount:k8sbot-my-cluster \
@@ -104,7 +114,7 @@ It needs, and neither `cub cluster up` nor the manifests grant:
     --permission EditChildren:serviceaccount:k8sbot-my-cluster
   ```
 
-- On the cluster: `get`, `list` and `watch` on each observed resource type, for k8sbot's ServiceAccount, cluster-wide unless every observed resource of the type is declared with its namespace. Without it k8sbot logs once that the watch failed and copies nothing for that resource.
+- On the cluster: `get`, `list` and `watch` on each resource type the observe Unit lists, for k8sbot's ServiceAccount, cluster-wide unless every observed resource of the type is declared with its namespace. Without it k8sbot logs once that the watch failed and copies nothing for that resource.
 
   ```yaml
   apiVersion: rbac.authorization.k8s.io/v1
@@ -112,8 +122,8 @@ It needs, and neither `cub cluster up` nor the manifests grant:
   metadata:
     name: k8sbot-observe
   rules:
-    - apiGroups: ["platform.example.com"]
-      resources: ["xclusters"]
+    - apiGroups: ["cert-manager.io"]
+      resources: ["certificates"]
       verbs: ["get", "list", "watch"]
   ```
 
@@ -180,7 +190,7 @@ All configuration is via environment variables:
 | `ARGO_REFRESH_TYPE` | no | `hard` (default) or `normal`. |
 | `ARGO_APP` | no | The single Argo CD Application every matching event syncs. If unset, the event's Space slug resolves to every Application whose OCI source names that Space, plus the one named after it. |
 | `CONFIGHUB_REPORT_LIVE_STATUS` | no | `false` to disable live-status reporting. On by default; see [Live-status reporting](#live-status-reporting). Needs Kubernetes access. |
-| `CONFIGHUB_OBSERVED_SPACE` | no | Slug of the Space k8sbot writes observed resources to. Unset, it observes nothing; see [Observing resources](#observing-resources). Needs Kubernetes access. |
+| `CONFIGHUB_OBSERVED_SPACE` | no | Slug of the Space k8sbot writes observed resources to. Unset, it observes nothing; see [Observing resources](#observing-resources). Needs `CONFIGHUB_TARGET` and Kubernetes access. |
 | `METRICS_ENABLED` | no | `false` to turn metrics off: k8sbot opens no port. On by default. See [Metrics](#metrics). |
 | `METRICS_ADDR` | no | Address to serve Prometheus metrics on, at `/metrics`. Defaults to `:9090`; changing the port means changing the manifests' `containerPort` too. See [Metrics](#metrics). |
 

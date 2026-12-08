@@ -34,6 +34,9 @@ type fakeObserveHub struct {
 	data   map[uuid.UUID][]byte
 	writes []string // slugs, in the order written
 	fail   error
+	// targetObserve is the Target's observe annotation; the Target is in the
+	// Space "cluster", and every Unit outside it and "observed" is released to it.
+	targetObserve string
 }
 
 func newFakeObserveHub() *fakeObserveHub {
@@ -68,17 +71,43 @@ func (h *fakeObserveHub) put(space, slug, data string, annotations map[string]st
 	return unit
 }
 
-func (h *fakeObserveHub) observingUnits(context.Context) ([]goclientnew.Unit, error) {
+func (h *fakeObserveHub) target(context.Context) (observedTarget, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.fail != nil {
-		return nil, h.fail
+		return observedTarget{}, h.fail
+	}
+	return observedTarget{ID: fakeTargetID, SpaceID: h.space("cluster"), Name: "cluster/target", ObserveUnit: h.targetObserve}, nil
+}
+
+var fakeTargetID = uuid.New()
+
+// ruleUnits answers as ConfigHub does for the one where the tests use: the
+// presence of an annotation.
+func (h *fakeObserveHub) ruleUnits(_ context.Context, targetID uuid.UUID, rule observeRule) ([]goclientnew.Unit, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if targetID != fakeTargetID {
+		return nil, fmt.Errorf("asked for another target")
 	}
 	var units []goclientnew.Unit
 	for _, unit := range h.units {
-		if unit.Annotations[observeAnnotation] != "" {
-			units = append(units, *unit)
+		if unit.SpaceID == h.spaces["cluster"] || unit.SpaceID == h.spaces["observed"] {
+			continue
 		}
+		if !strings.Contains(string(h.data[unit.UnitID]), "kind: "+rule.Kind+"\n") {
+			continue
+		}
+		switch rule.Where {
+		case "":
+		case "Annotations ? 'opt-in'":
+			if _, ok := unit.Annotations["opt-in"]; !ok {
+				continue
+			}
+		default:
+			return nil, fmt.Errorf("invalid where %q", rule.Where)
+		}
+		units = append(units, *unit)
 	}
 	return units, nil
 }
@@ -207,19 +236,42 @@ func waitFor(t *testing.T, what string, condition func() bool) {
 
 func TestObservePlan(t *testing.T) {
 	hub := newFakeObserveHub()
-	hub.put("dev", "status-fields", observeUnitData, nil)
-	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
-	hub.put("dev", "unannotated", clusterUnitData, nil)
-	hub.put("prod", "cluster", clusterUnitData, map[string]string{observeAnnotation: "no-such-unit"})
+	hub.put("cluster", "observe", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	other := hub.put("prod", "cluster", strings.Replace(clusterUnitData, "team-a", "team-b", 1), map[string]string{"opt-in": ""})
 	o, _ := newTestObserver(t, hub)
 
+	// A Target that names no observe Unit, then one that names a missing one.
+	for _, name := range []string{"", "no-such-unit"} {
+		hub.targetObserve = name
+		if targets, err := o.plan(context.Background()); err != nil || len(targets) != 0 {
+			t.Fatalf("observe unit %q: targets = %v, err = %v; want none", name, targets, err)
+		}
+	}
+
+	// Every Unit released to the Target that holds the type.
+	hub.targetObserve = "observe"
 	targets, err := o.plan(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(targets) != 1 {
-		t.Fatalf("targets = %v, want the one XCluster of dev/cluster", targets)
+	if len(targets) != 2 || targets[0].UnitID != cluster.UnitID || targets[1].UnitID != other.UnitID {
+		t.Fatalf("targets = %v, want the XCluster of dev/cluster and of prod/cluster", targets)
 	}
+
+	// A where narrows the rule to the Units it matches.
+	hub.put("cluster", "observe", observeUnitData+"    where: Annotations ? 'opt-in'\n", nil)
+	if targets, err = o.plan(context.Background()); err != nil || len(targets) != 1 || targets[0].Name != "team-b" {
+		t.Fatalf("with a where: targets = %v, err = %v; want team-b only", targets, err)
+	}
+	// One ConfigHub refuses drops the rule and is not an error of the plan.
+	hub.put("cluster", "observe", observeUnitData+"    where: nonsense\n", nil)
+	if targets, err = o.plan(context.Background()); err != nil || len(targets) != 0 {
+		t.Fatalf("with a refused where: targets = %v, err = %v; want none", targets, err)
+	}
+
+	hub.put("cluster", "observe", observeUnitData, nil)
+	targets, _ = o.plan(context.Background())
 	got := targets[0]
 	if got.Kind != "XCluster" || got.Name != "team-a" || got.UnitID != cluster.UnitID || got.SpaceSlug != "dev" || len(got.Paths) != 2 {
 		t.Errorf("target = %+v", got)
@@ -247,8 +299,9 @@ func TestObservedSlugLength(t *testing.T) {
 func TestObserveWritesChanges(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.put("dev", "status-fields", observeUnitData, nil)
-	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	hub.targetObserve = "observe"
+	hub.put("cluster", "observe", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 	o, dyn := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "False"))
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -310,8 +363,9 @@ status:
 func TestObserveRestartWritesNothing(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.put("dev", "status-fields", observeUnitData, nil)
-	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	hub.targetObserve = "observe"
+	hub.put("cluster", "observe", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 
 	for run := 0; run < 2; run++ {
 		o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
@@ -332,13 +386,14 @@ func TestObserveRestartWritesNothing(t *testing.T) {
 	}
 }
 
-// Taking the annotation away stops the watch; a failure to ask ConfigHub
+// Taking the rule or the Target's annotation away stops the watch; a failure to ask ConfigHub
 // keeps the watches there are.
 func TestObserveReconcile(t *testing.T) {
 	hub := newFakeObserveHub()
 	hub.space("observed")
-	hub.put("dev", "status-fields", observeUnitData, nil)
-	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	hub.targetObserve = "observe"
+	hub.put("cluster", "observe", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
 	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -357,18 +412,21 @@ func TestObserveReconcile(t *testing.T) {
 	hub.fail = nil
 
 	// A type the observe Unit no longer lists.
-	hub.put("dev", "status-fields", "observe:\n  - apiVersion: apps/v1\n    kind: Deployment\n    paths: [status]\n", nil)
+	hub.put("cluster", "observe", "observe:\n  - apiVersion: apps/v1\n    kind: Deployment\n    paths: [status]\n", nil)
 	o.refresh(ctx)
 	if o.watchCount() != 0 {
 		t.Errorf("%d watches after the rule was removed, want 0", o.watchCount())
 	}
 
-	hub.put("dev", "status-fields", observeUnitData, nil)
+	hub.put("cluster", "observe", observeUnitData, nil)
 	o.refresh(ctx)
-	hub.put("dev", "cluster", clusterUnitData, nil)
+	if o.watchCount() != 1 {
+		t.Errorf("%d watches after the rule came back, want 1", o.watchCount())
+	}
+	hub.targetObserve = ""
 	o.refresh(ctx)
 	if o.watchCount() != 0 {
-		t.Errorf("%d watches after the annotation was removed, want 0", o.watchCount())
+		t.Errorf("%d watches after the target's annotation was removed, want 0", o.watchCount())
 	}
 }
 

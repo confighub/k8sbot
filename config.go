@@ -120,7 +120,7 @@ type envVars struct {
 	ArgoRefreshType  string `env:"ARGO_REFRESH_TYPE" json:"ARGO_REFRESH_TYPE" default:"hard" enum:"hard,normal" description:"Argo CD only: refresh to request. hard re-resolves the source, including an OCI tag's digest."`
 	ArgoApp          string `env:"ARGO_APP" json:"ARGO_APP" description:"Argo CD only: the one Application every event syncs. Unset, the event's Space names the Applications to sync."`
 	ReportLiveStatus string `env:"CONFIGHUB_REPORT_LIVE_STATUS" json:"CONFIGHUB_REPORT_LIVE_STATUS" default:"true" enum:"true,false" description:"Whether k8sbot writes the status of what the controller deployed to each Release's LiveStatus."`
-	ObservedSpace    string `env:"CONFIGHUB_OBSERVED_SPACE" json:"CONFIGHUB_OBSERVED_SPACE" description:"Slug of the ConfigHub Space k8sbot writes observed resources to. When set, k8sbot watches the resources of every Unit whose confighub.com/observe annotation names an observe Unit, and copies the fields that Unit selects, such as status, into one Unit per resource in this Space. Unset, it observes nothing."`
+	ObservedSpace    string `env:"CONFIGHUB_OBSERVED_SPACE" json:"CONFIGHUB_OBSERVED_SPACE" description:"Slug of the ConfigHub Space k8sbot writes observed resources to. When set, with CONFIGHUB_TARGET, k8sbot reads the observe Unit that the Target's confighub.com/observe annotation names, watches the resources it selects among those released to the Target, and copies the fields it lists, such as status, into one Unit per resource in this Space. Unset, it observes nothing."`
 	MetricsEnabled   string `env:"METRICS_ENABLED" json:"METRICS_ENABLED" default:"true" enum:"true,false" description:"Whether k8sbot serves Prometheus metrics. false opens no metrics port."`
 	MetricsAddr      string `env:"METRICS_ADDR" json:"METRICS_ADDR" default:":9090" description:"Address k8sbot serves Prometheus metrics on, at /metrics: sync, unresolved event and live-status report counts."`
 }
@@ -183,6 +183,11 @@ func loadConfig() (config, error) {
 		}
 	} else {
 		cfg.FluxNamespace = ""
+	}
+
+	// What to observe is read from the Target.
+	if cfg.ObservedSpace != "" && cfg.Target == "" {
+		return config{}, fmt.Errorf("CONFIGHUB_OBSERVED_SPACE is set and CONFIGHUB_TARGET is not: the target names what to observe")
 	}
 
 	var missing []string

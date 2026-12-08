@@ -29,6 +29,10 @@ type observeRule struct {
 	APIVersion string   `json:"apiVersion"`
 	Kind       string   `json:"kind"`
 	Paths      []string `json:"paths"`
+	// Where narrows the rule to the Units a ConfigHub filter on Units matches,
+	// such as "Annotations ? 'confighub.com/observe'" or "Labels.Tier = 'edge'".
+	// Empty, the rule covers every Unit released to the Target.
+	Where string `json:"where,omitempty"`
 }
 
 // observeSpec is the data of an observe Unit, an AppConfig/YAML Unit:
@@ -39,6 +43,7 @@ type observeRule struct {
 //	    paths:
 //	      - status.atProvider
 //	      - status.conditions
+//	    where: Labels.Tier = 'edge'    # optional
 type observeSpec struct {
 	Observe []observeRule `json:"observe"`
 }
@@ -51,7 +56,14 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 	if err := yaml.UnmarshalStrict(data, &spec); err != nil {
 		return observeSpec{}, err
 	}
+	seen := map[string]bool{}
 	for i, rule := range spec.Observe {
+		// One rule per type: which paths a resource gets must not depend on
+		// which of two rules listed its Unit first.
+		if seen[rule.APIVersion+"/"+rule.Kind] {
+			return observeSpec{}, fmt.Errorf("observe[%d]: a second rule for %s %s", i, rule.APIVersion, rule.Kind)
+		}
+		seen[rule.APIVersion+"/"+rule.Kind] = true
 		if rule.APIVersion == "" || rule.Kind == "" {
 			return observeSpec{}, fmt.Errorf("observe[%d]: apiVersion and kind are required", i)
 		}
@@ -69,16 +81,6 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 		}
 	}
 	return spec, nil
-}
-
-// rule returns the rule for a resource type, if the spec has one.
-func (s observeSpec) rule(apiVersion, kind string) (observeRule, bool) {
-	for _, rule := range s.Observe {
-		if rule.APIVersion == apiVersion && rule.Kind == kind {
-			return rule, true
-		}
-	}
-	return observeRule{}, false
 }
 
 // splitPath splits a dotted path into its keys. A leading dot is allowed, as
