@@ -1,0 +1,395 @@
+// Copyright (C) ConfigHub, Inc.
+// SPDX-License-Identifier: MIT
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	goclientnew "github.com/confighub/sdk/core/openapi/goclient-new"
+	"github.com/google/uuid"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+)
+
+var (
+	xclusterGVK = schema.GroupVersionKind{Group: "platform.example.com", Version: "v1alpha1", Kind: "XCluster"}
+	xclusterGVR = schema.GroupVersionResource{Group: "platform.example.com", Version: "v1alpha1", Resource: "xclusters"}
+)
+
+// fakeObserveHub is an in-memory ConfigHub: Units by Space, with their data.
+type fakeObserveHub struct {
+	mu     sync.Mutex
+	spaces map[string]uuid.UUID
+	units  map[uuid.UUID]*goclientnew.Unit
+	data   map[uuid.UUID][]byte
+	writes []string // slugs, in the order written
+	fail   error
+}
+
+func newFakeObserveHub() *fakeObserveHub {
+	return &fakeObserveHub{spaces: map[string]uuid.UUID{}, units: map[uuid.UUID]*goclientnew.Unit{}, data: map[uuid.UUID][]byte{}}
+}
+
+func (h *fakeObserveHub) space(slug string) uuid.UUID {
+	if id, ok := h.spaces[slug]; ok {
+		return id
+	}
+	h.spaces[slug] = uuid.New()
+	return h.spaces[slug]
+}
+
+// put adds or replaces a Unit and its data.
+func (h *fakeObserveHub) put(space, slug, data string, annotations map[string]string) *goclientnew.Unit {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	spaceID := h.space(space)
+	for _, unit := range h.units {
+		if unit.SpaceID == spaceID && unit.Slug == slug {
+			unit.Annotations = annotations
+			unit.DataHash = fmt.Sprintf("%x", data)
+			h.data[unit.UnitID] = []byte(data)
+			return unit
+		}
+	}
+	unit := &goclientnew.Unit{UnitID: uuid.New(), SpaceID: spaceID, SpaceSlug: space, Slug: slug,
+		Annotations: annotations, DataHash: fmt.Sprintf("%x", data)}
+	h.units[unit.UnitID] = unit
+	h.data[unit.UnitID] = []byte(data)
+	return unit
+}
+
+func (h *fakeObserveHub) observingUnits(context.Context) ([]goclientnew.Unit, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.fail != nil {
+		return nil, h.fail
+	}
+	var units []goclientnew.Unit
+	for _, unit := range h.units {
+		if unit.Annotations[observeAnnotation] != "" {
+			units = append(units, *unit)
+		}
+	}
+	return units, nil
+}
+
+func (h *fakeObserveHub) findUnit(_ context.Context, spaceID uuid.UUID, slug string) (*goclientnew.Unit, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, unit := range h.units {
+		if unit.SpaceID == spaceID && unit.Slug == slug {
+			found := *unit
+			return &found, nil
+		}
+	}
+	return nil, nil
+}
+
+func (h *fakeObserveHub) unitData(_ context.Context, _, unitID uuid.UUID) ([]byte, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.data[unitID], nil
+}
+
+func (h *fakeObserveHub) findSpace(_ context.Context, slug string) (uuid.UUID, bool, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	id, ok := h.spaces[slug]
+	return id, ok, nil
+}
+
+func (h *fakeObserveHub) createUnit(_ context.Context, spaceID uuid.UUID, unit goclientnew.Unit) (*goclientnew.Unit, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	unit.UnitID, unit.SpaceID = uuid.New(), spaceID
+	h.units[unit.UnitID] = &unit
+	created := unit
+	return &created, nil
+}
+
+func (h *fakeObserveHub) writeUnitData(_ context.Context, _, unitID uuid.UUID, data []byte, _ string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.data[unitID] = data
+	h.writes = append(h.writes, h.units[unitID].Slug)
+	return nil
+}
+
+func (h *fakeObserveHub) writeCount() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.writes)
+}
+
+func (h *fakeObserveHub) observed(slug string) (*goclientnew.Unit, string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, unit := range h.units {
+		if unit.SpaceID == h.spaces["observed"] && unit.Slug == slug {
+			return unit, string(h.data[unit.UnitID])
+		}
+	}
+	return nil, ""
+}
+
+const observeUnitData = `observe:
+  - apiVersion: platform.example.com/v1alpha1
+    kind: XCluster
+    paths:
+      - status.atProvider
+      - status.conditions
+`
+
+const clusterUnitData = `apiVersion: platform.example.com/v1alpha1
+kind: XCluster
+metadata:
+  name: team-a
+spec:
+  region: us-east-1
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: not-observed
+`
+
+func liveXCluster(name string, unitID uuid.UUID, ready string) *unstructured.Unstructured {
+	object := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "platform.example.com/v1alpha1",
+		"kind":       "XCluster",
+		"metadata": map[string]any{
+			"name": name,
+			"annotations": map[string]any{
+				originAnnotation: fmt.Sprintf(`{"spaceId":"s","spaceSlug":"dev","unitId":"%s","unitSlug":"cluster","revisionNum":3}`, unitID),
+			},
+		},
+		"status": map[string]any{
+			"atProvider": map[string]any{"endpoint": "https://team-a.example.com"},
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": ready, "lastTransitionTime": "2026-12-01T10:00:00Z"},
+			},
+		},
+	}}
+	return object
+}
+
+func newTestObserver(t *testing.T, hub *fakeObserveHub, objects ...runtime.Object) (*observer, *dynamicfake.FakeDynamicClient) {
+	t.Helper()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{xclusterGVR: "XClusterList"}, objects...)
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.AddSpecific(xclusterGVK, xclusterGVR, xclusterGVR.GroupVersion().WithResource("xcluster"), meta.RESTScopeRoot)
+	o := buildObserver(hub, dyn, mapper, "observed")
+	o.settle, o.minInterval = 10*time.Millisecond, 0
+	return o, dyn
+}
+
+func waitFor(t *testing.T, what string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestObservePlan(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.put("dev", "status-fields", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	hub.put("dev", "unannotated", clusterUnitData, nil)
+	hub.put("prod", "cluster", clusterUnitData, map[string]string{observeAnnotation: "no-such-unit"})
+	o, _ := newTestObserver(t, hub)
+
+	targets, err := o.plan(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targets) != 1 {
+		t.Fatalf("targets = %v, want the one XCluster of dev/cluster", targets)
+	}
+	got := targets[0]
+	if got.Kind != "XCluster" || got.Name != "team-a" || got.UnitID != cluster.UnitID || got.SpaceSlug != "dev" || len(got.Paths) != 2 {
+		t.Errorf("target = %+v", got)
+	}
+	if slug := got.observedSlug(); slug != "dev-cluster-xcluster-team-a" {
+		t.Errorf("observed slug = %q", slug)
+	}
+}
+
+func TestObservedSlugLength(t *testing.T) {
+	target := observeTarget{SpaceSlug: strings.Repeat("s", 80), UnitSlug: strings.Repeat("u", 80), Kind: "XCluster", Name: "team-a"}
+	other := target
+	other.Name = "team-b"
+	if len(target.observedSlug()) > slugMaxLength {
+		t.Errorf("slug is %d characters", len(target.observedSlug()))
+	}
+	if target.observedSlug() == other.observedSlug() {
+		t.Error("two resources share a shortened slug")
+	}
+}
+
+// The whole path: the annotated Unit is found, its resource watched, the
+// selected fields written once, written again when they change, and not when
+// only noise does.
+func TestObserveWritesChanges(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.put("dev", "status-fields", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	o, dyn := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "False"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go o.runWorker(ctx)
+	defer o.queue.ShutDown()
+	o.refresh(ctx)
+
+	waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
+	unit, data := hub.observed("dev-cluster-xcluster-team-a")
+	if unit == nil {
+		t.Fatal("no observed unit was created")
+	}
+	if unit.ToolchainType != observedToolchain || unit.Labels["ObservedUnit"] != "cluster" ||
+		unit.Annotations["confighub.com/observed-unit-id"] != cluster.UnitID.String() {
+		t.Errorf("observed unit = %+v", unit)
+	}
+	want := `apiVersion: platform.example.com/v1alpha1
+kind: XCluster
+metadata:
+  name: team-a
+status:
+  atProvider:
+    endpoint: https://team-a.example.com
+  conditions:
+    Ready:
+      status: "False"
+`
+	if data != want {
+		t.Errorf("observed data:\n%s\nwant:\n%s", data, want)
+	}
+
+	// Noise only: a new transition time and a field no path selects.
+	noisy := liveXCluster("team-a", cluster.UnitID, "False")
+	_ = unstructured.SetNestedField(noisy.Object, int64(9), "status", "observedGeneration")
+	conditions, _, _ := unstructured.NestedSlice(noisy.Object, "status", "conditions")
+	conditions[0].(map[string]any)["lastTransitionTime"] = "2026-12-03T00:00:00Z"
+	_ = unstructured.SetNestedSlice(noisy.Object, conditions, "status", "conditions")
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, noisy, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// A real change, after it: one more write, which shows the noisy update was
+	// read and written nothing.
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, liveXCluster("team-a", cluster.UnitID, "True"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the write of the change", func() bool {
+		_, data := hub.observed("dev-cluster-xcluster-team-a")
+		return strings.Contains(data, `status: "True"`)
+	})
+	time.Sleep(100 * time.Millisecond)
+	if got := hub.writeCount(); got != 2 {
+		t.Errorf("%d writes, want 2: one at first sight and one for the change", got)
+	}
+}
+
+// A restart finds the Unit an earlier run wrote and, when the object has not
+// changed, writes nothing.
+func TestObserveRestartWritesNothing(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.put("dev", "status-fields", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+
+	for run := 0; run < 2; run++ {
+		o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
+		ctx, cancel := context.WithCancel(context.Background())
+		go o.runWorker(ctx)
+		o.refresh(ctx)
+		if run == 0 {
+			waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
+		} else {
+			time.Sleep(200 * time.Millisecond)
+		}
+		o.queue.ShutDown()
+		o.stopAll()
+		cancel()
+	}
+	if got := hub.writeCount(); got != 1 {
+		t.Errorf("%d writes across a restart, want 1", got)
+	}
+}
+
+// Taking the annotation away stops the watch; a failure to ask ConfigHub
+// keeps the watches there are.
+func TestObserveReconcile(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.put("dev", "status-fields", observeUnitData, nil)
+	cluster := hub.put("dev", "cluster", clusterUnitData, map[string]string{observeAnnotation: "status-fields"})
+	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer o.stopAll()
+
+	o.refresh(ctx)
+	if o.watchCount() != 1 {
+		t.Fatalf("%d watches, want 1", o.watchCount())
+	}
+
+	hub.fail = fmt.Errorf("unavailable")
+	o.refresh(ctx)
+	if o.watchCount() != 1 {
+		t.Errorf("%d watches after a failed refresh, want the 1 there was", o.watchCount())
+	}
+	hub.fail = nil
+
+	// A type the observe Unit no longer lists.
+	hub.put("dev", "status-fields", "observe:\n  - apiVersion: apps/v1\n    kind: Deployment\n    paths: [status]\n", nil)
+	o.refresh(ctx)
+	if o.watchCount() != 0 {
+		t.Errorf("%d watches after the rule was removed, want 0", o.watchCount())
+	}
+
+	hub.put("dev", "status-fields", observeUnitData, nil)
+	o.refresh(ctx)
+	hub.put("dev", "cluster", clusterUnitData, nil)
+	o.refresh(ctx)
+	if o.watchCount() != 0 {
+		t.Errorf("%d watches after the annotation was removed, want 0", o.watchCount())
+	}
+}
+
+func TestPickObserved(t *testing.T) {
+	unitID := uuid.New()
+	target := observeTarget{Kind: "XCluster", Name: "team-a", UnitID: unitID}
+	mine := liveXCluster("team-a", unitID, "True")
+	theirs := liveXCluster("team-a", uuid.New(), "True")
+	unstamped := liveXCluster("team-a", unitID, "True")
+	unstamped.SetAnnotations(nil)
+
+	if got := pickObserved([]any{theirs, mine}, target); got != mine {
+		t.Error("did not pick the object stamped with the target's Unit")
+	}
+	if got := pickObserved([]any{theirs}, target); got != nil {
+		t.Error("picked an object stamped with another Unit")
+	}
+	if got := pickObserved([]any{unstamped}, target); got != unstamped {
+		t.Error("did not take an unstamped object on its name")
+	}
+	if got := pickObserved([]any{liveXCluster("other", unitID, "True")}, target); got != nil {
+		t.Error("picked an object of another name")
+	}
+}

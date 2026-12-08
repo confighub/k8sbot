@@ -63,6 +63,62 @@ When `CONFIGHUB_TARGET` names the Target that represents the cluster, k8sbot col
 
 Collecting needs Kubernetes discovery and `list` on CustomResourceDefinitions, StorageClasses and IngressClasses, which the `k8sbot-read` `ClusterRole` grants, and Edit on the Target. The Amazon VPC CNI installs its PolicyEndpoint CRD whether or not it enforces NetworkPolicy, so on a cluster running it k8sbot also gets the `amazon-vpc-cni` ConfigMap in `kube-system`, which the `k8sbot-read` `Role` there grants for that one ConfigMap. Like live-status reporting, it is best-effort: if it fails, k8sbot logs a warning and goes on syncing. It runs once per start, so a cluster upgrade reaches the Target's facts when k8sbot next restarts. The facts describe the cluster k8sbot runs in, which under Sveltos is the management cluster. `cub cluster up` sets `CONFIGHUB_TARGET` to the cluster's Target.
 
+### Observing resources
+
+k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports is readable in ConfigHub: by `cub`, by a filter such as `--where-data`, and by a Link that feeds a field into other configuration. It is off until `CONFIGHUB_OBSERVED_SPACE` names the Space to write to.
+
+What is observed is decided in ConfigHub, beside the configuration, in two parts:
+
+- An **observe Unit** says which fields to copy, for each resource type. It is an AppConfig/YAML Unit in the same Space as the Units it serves, so it is in no Release and clones with a variant:
+
+  ```yaml
+  observe:
+    - apiVersion: platform.example.com/v1alpha1
+      kind: XCluster
+      paths:
+        - status.atProvider
+        - status.conditions
+  ```
+
+- The annotation **`confighub.com/observe`** on a Unit (the Unit's own annotation, not one in its data) names the observe Unit by slug: `cub unit update --patch --space dev cluster --annotation confighub.com/observe=status-fields`. Every resource in that Unit of a type the observe Unit lists is observed. Resources of other types, and Units without the annotation, are not.
+
+k8sbot asks ConfigHub for the annotated Units it can view every minute and after every event it receives, and keeps one watch per observed resource, by name, on the cluster it runs in. It watches no type it was not asked for and no object no Unit declares, and at most 500 resources; the rest are named in its log. A namespaced resource declared without a namespace is watched by name in every namespace. A live object stamped (`confighub.com/origin`) as coming from another Unit is not taken for the Unit's.
+
+Each observed resource is written to its own Unit in the observed Space, named `<space>-<unit>-<kind>-<name>`, as AppConfig/YAML: `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the value at each path, where the resource has it. A path is dotted map keys (`status.atProvider`); it does not index a list. Two things are changed on the way, so that a Revision of an observed Unit means a selected field changed:
+
+- A list of conditions becomes a map keyed by condition type, so `status.conditions.Ready.status` is a path whatever order the controller wrote the list in.
+- `lastTransitionTime`, `lastHeartbeatTime`, `lastUpdateTime`, `lastProbeTime` and `observedGeneration` are left out of every condition.
+
+k8sbot writes only when the result differs from what the Unit holds, at most every 30 seconds per resource, after the object has been quiet for 5 seconds. A restart writes nothing for an object that has not changed. The Unit carries the labels `ObservedBy`, `ObservedSpace`, `ObservedUnit` and `ObservedKind`, and annotations naming the Space, the Unit and the resource it mirrors. It is left as it is when its resource is deleted or stops being observed. Secrets are never observed.
+
+It needs, and neither `cub cluster up` nor the manifests grant:
+
+- In ConfigHub: View and ViewChildren on the Spaces holding the annotated Units, and View, ViewChildren, CreateChildren and EditChildren on the observed Space. Keeping the observed Units in a Space of their own means k8sbot needs no write access beside the configuration.
+
+  ```sh
+  cub space create my-cluster-observed
+  cub space update --patch my-cluster-observed \
+    --permission View:serviceaccount:k8sbot-my-cluster \
+    --permission ViewChildren:serviceaccount:k8sbot-my-cluster \
+    --permission CreateChildren:serviceaccount:k8sbot-my-cluster \
+    --permission EditChildren:serviceaccount:k8sbot-my-cluster
+  ```
+
+- On the cluster: `get`, `list` and `watch` on each observed resource type, for k8sbot's ServiceAccount, cluster-wide unless every observed resource of the type is declared with its namespace. Without it k8sbot logs once that the watch failed and copies nothing for that resource.
+
+  ```yaml
+  apiVersion: rbac.authorization.k8s.io/v1
+  kind: ClusterRole
+  metadata:
+    name: k8sbot-observe
+  rules:
+    - apiGroups: ["platform.example.com"]
+      resources: ["xclusters"]
+      verbs: ["get", "list", "watch"]
+  ```
+
+The resources must be on the cluster k8sbot runs in. Under Argo CD hub and spoke, or Sveltos, a resource delivered to another cluster is not observed. Like live-status reporting, observing is best-effort: a failure is logged and tried again, and never stops syncing.
+
 ### Metrics
 
 k8sbot records its counters with OpenTelemetry and serves them in the Prometheus text format at `/metrics` on `METRICS_ADDR` (`:9090` by default), through the OpenTelemetry Prometheus exporter. Each is labeled with `controller` (the OpenTelemetry instrument name is in parentheses):
@@ -124,6 +180,7 @@ All configuration is via environment variables:
 | `ARGO_REFRESH_TYPE` | no | `hard` (default) or `normal`. |
 | `ARGO_APP` | no | The single Argo CD Application every matching event syncs. If unset, the event's Space slug resolves to every Application whose OCI source names that Space, plus the one named after it. |
 | `CONFIGHUB_REPORT_LIVE_STATUS` | no | `false` to disable live-status reporting. On by default; see [Live-status reporting](#live-status-reporting). Needs Kubernetes access. |
+| `CONFIGHUB_OBSERVED_SPACE` | no | Slug of the Space k8sbot writes observed resources to. Unset, it observes nothing; see [Observing resources](#observing-resources). Needs Kubernetes access. |
 | `METRICS_ENABLED` | no | `false` to turn metrics off: k8sbot opens no port. On by default. See [Metrics](#metrics). |
 | `METRICS_ADDR` | no | Address to serve Prometheus metrics on, at `/metrics`. Defaults to `:9090`; changing the port means changing the manifests' `containerPort` too. See [Metrics](#metrics). |
 
@@ -239,7 +296,7 @@ docker build -t ghcr.io/confighub/k8sbot:dev .
 
 Three workflows:
 
-- `.github/workflows/build.yml` builds and pushes **development** images to `ghcr.io/confighub/k8sbot` on pushes to `main` and on PRs (tags `main`, `pr-N`, `sha-…`). No semver, no `:latest`.
+- `.github/workflows/build.yml` builds **development** images on pushes to `main` and on PRs, and pushes them to `ghcr.io/confighub/k8sbot` for `main` (tags `main`, `sha-…`) and for a PR from a branch of this repository that carries the `preview-image` label (tags `pr-N`, `sha-…`), on the labelling and on every push after it. No semver, no `:latest`.
 - `.github/workflows/release.yml` cuts a **release** when you push a `vX.Y.Z` git tag: it builds the semver image (`:vX.Y.Z`, plus `:latest`), with the manifests in it, then publishes the installer package to `oci://ghcr.io/confighub/packages/k8sbot:X.Y.Z`, signed. The manifests and the package name the release they run, so set it first: `scripts/set-version.sh vX.Y.Z`, merge that, then push the tag. `release.yml` fails for a tag they don't name. A manifest or package change ships with the next release.
 - `.github/workflows/package.yml` tests the **installer package** in `manifests/package` with `scripts/test-package.sh`, which you can run locally.
 

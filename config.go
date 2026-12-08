@@ -71,6 +71,11 @@ type config struct {
 	// skipped with a warning rather than failing the bot.
 	ReportLiveStatus bool
 
+	// ObservedSpace is the slug of the ConfigHub Space k8sbot writes observed
+	// resources to: one Unit per resource a Unit asks to have observed, with the
+	// fields its observe Unit selects. Empty, k8sbot observes nothing.
+	ObservedSpace string
+
 	// MetricsEnabled turns the Prometheus metrics server on (the default). Set
 	// METRICS_ENABLED=false and k8sbot opens no metrics port and its counters
 	// stay no-ops.
@@ -115,6 +120,7 @@ type envVars struct {
 	ArgoRefreshType  string `env:"ARGO_REFRESH_TYPE" json:"ARGO_REFRESH_TYPE" default:"hard" enum:"hard,normal" description:"Argo CD only: refresh to request. hard re-resolves the source, including an OCI tag's digest."`
 	ArgoApp          string `env:"ARGO_APP" json:"ARGO_APP" description:"Argo CD only: the one Application every event syncs. Unset, the event's Space names the Applications to sync."`
 	ReportLiveStatus string `env:"CONFIGHUB_REPORT_LIVE_STATUS" json:"CONFIGHUB_REPORT_LIVE_STATUS" default:"true" enum:"true,false" description:"Whether k8sbot writes the status of what the controller deployed to each Release's LiveStatus."`
+	ObservedSpace    string `env:"CONFIGHUB_OBSERVED_SPACE" json:"CONFIGHUB_OBSERVED_SPACE" description:"Slug of the ConfigHub Space k8sbot writes observed resources to. When set, k8sbot watches the resources of every Unit whose confighub.com/observe annotation names an observe Unit, and copies the fields that Unit selects, such as status, into one Unit per resource in this Space. Unset, it observes nothing."`
 	MetricsEnabled   string `env:"METRICS_ENABLED" json:"METRICS_ENABLED" default:"true" enum:"true,false" description:"Whether k8sbot serves Prometheus metrics. false opens no metrics port."`
 	MetricsAddr      string `env:"METRICS_ADDR" json:"METRICS_ADDR" default:":9090" description:"Address k8sbot serves Prometheus metrics on, at /metrics: sync, unresolved event and live-status report counts."`
 }
@@ -135,6 +141,7 @@ func loadConfig() (config, error) {
 		ArgoRefreshType:  env.ArgoRefreshType,
 		ArgoApp:          env.ArgoApp,
 		ReportLiveStatus: env.ReportLiveStatus != "false",
+		ObservedSpace:    strings.TrimSpace(env.ObservedSpace),
 		MetricsEnabled:   env.MetricsEnabled != "false",
 		MetricsAddr:      env.MetricsAddr,
 	}

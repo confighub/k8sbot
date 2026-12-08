@@ -6,10 +6,16 @@ name: build
 # Development image builds for branches and PRs. Tagged releases (semver image)
 # are handled by release.yml, so this workflow does not run on
 # tags and never produces a semver or :latest image.
+#
+# An image is pushed for main, and for a pull request from a branch of this
+# repository that carries the preview-image label: on the labelling and on every
+# push after it, tagged pr-<number> and sha-<commit>. A pull request from a fork
+# is built and never pushed, labelled or not: its token cannot write packages.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -62,7 +68,10 @@ jobs:
           # architectures as released ones, or a branch build is untestable
           # exactly where a release would be.
           platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name != 'pull_request' }}
+          push: >-
+            ${{ github.event_name != 'pull_request' ||
+            (contains(github.event.pull_request.labels.*.name, 'preview-image') &&
+            github.event.pull_request.head.repo.full_name == github.repository) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

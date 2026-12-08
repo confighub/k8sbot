@@ -36,6 +36,7 @@ import (
 
 	"github.com/confighub/sdk/core/channel"
 	"github.com/confighub/sdk/core/cubapi"
+	goclientnew "github.com/confighub/sdk/core/openapi/goclient-new"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -92,9 +93,27 @@ func main() {
 	// handled in delivery order on the poll goroutine regardless. The handler
 	// is registered whether or not the Channel declares the command; undeclared,
 	// the listener says so at start and no run arrives.
+	//
+	// The observer, when there is one, is told of every event after it is
+	// handled: a published Release may have changed which resources exist.
+	var observe *observer
+	if cfg.ObservedSpace != "" {
+		// Like live-status reporting, it needs Kubernetes access and is skipped
+		// with a warning without it.
+		if observe, err = newObserver(cfg, hub); err != nil {
+			log.Printf("[WARN] observing disabled: %v", err)
+			observe = nil
+		}
+	}
+	handleEvent := makeEventHandler(syncer, cfg)
 	listener := channel.NewListener(hub, cubapi.ParseRef(cfg.Channel), channel.Options{Concurrency: 1}).
 		Handle(commandSync, makeSyncHandler(syncer, cfg)).
-		OnEvent(makeEventHandler(syncer, cfg))
+		OnEvent(func(ctx context.Context, event *goclientnew.EventLog) {
+			handleEvent(ctx, event)
+			if observe != nil {
+				observe.Kick()
+			}
+		})
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
@@ -130,6 +149,12 @@ func main() {
 			log.Printf("[INFO] k8sbot: live-status reporting enabled")
 			g.Go(func() error { return rep.Run(gctx) })
 		}
+	}
+
+	// Copy the fields Units ask to have observed into the observed Space.
+	if observe != nil {
+		log.Printf("[INFO] k8sbot: observing enabled, writing to space %s", cfg.ObservedSpace)
+		g.Go(func() error { return observe.Run(gctx) })
 	}
 
 	if err := g.Wait(); err != nil && ctx.Err() == nil {
