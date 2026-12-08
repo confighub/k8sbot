@@ -205,7 +205,7 @@ cub unit list --space '*' --resource-type v1/Service \
 
 Each observed resource has its own Unit in the observed Space.
 
-**Its name** is `<kind>.<namespace>.<name>` in lower case: `certificate.traefik.int-wildcard`, or `nodepool.general` for a cluster-scoped resource. When a kind of the same name in another API group has taken that name, the Unit gets its group after the kind: `cluster.cluster.x-k8s.io.default.prod`.
+**Its name** is `<kind>.<namespace>.<name>` in lower case: `certificate.traefik.int-wildcard`, or `nodepool.general` for a cluster-scoped resource. When a kind of the same name in another API group has taken that name, the Unit gets its group after the kind: `cluster.cluster.x-k8s.io.default.prod`. A resource keeps its Unit when its `apiVersion` moves to another version of the same group. If both names are taken by other resources, the resource is not written and k8sbot says so in its log.
 
 **Its data** is AppConfig/YAML, so it is in no Release: the resource's `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the selected fields at the place they have in the resource.
 
@@ -263,7 +263,7 @@ A list counts as conditions when each element is a map with a `type` no other el
 
 So the Revisions of an observed Unit are the history of the selected fields: `cub revision list` shows when a certificate was renewed or an address changed.
 
-A new rule, or a new resource under a rule, is picked up within a minute, or at once after a Release is published to the Target.
+A new rule, or a new resource under a rule, is picked up within a minute, or at once after a Release is published to the Target. When the file names another Space, every observed resource is written there at once; the Units in the earlier Space stay as they were.
 
 ## Using what was observed
 
@@ -310,3 +310,4 @@ Link from it: an observed Unit is a Unit like any other, so a Link can read one 
 | `observe: watch of … failed (k8sbot needs get, list and watch on <resource>)` | The ClusterRole does not grant the type. Logged once per resource. |
 | `observe: the observed space "<slug>" does not exist, or k8sbot's identity cannot view it` | Create the Space, or grant k8sbot on it. |
 | `observe: … not observed: this k8sbot already observes 500 resources` | The limit. |
+| `observe: … is not written: the units … both mirror other resources` | Both names an observed Unit could have are taken by other resources. Rename or remove one of those Units. |

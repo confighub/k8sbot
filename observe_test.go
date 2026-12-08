@@ -552,6 +552,89 @@ type storeOnly struct{ store cache.Store }
 
 func (s storeOnly) GetStore() cache.Store { return s.store }
 
+func TestMirroredBy(t *testing.T) {
+	target := observeTarget{APIVersion: "cert-manager.io/v1", Kind: "Certificate", Namespace: "traefik", Name: "int-wildcard"}
+	unit := func(resource string) *goclientnew.Unit {
+		return &goclientnew.Unit{Annotations: map[string]string{observedResourceAnnotation: resource}}
+	}
+	for resource, want := range map[string]bool{
+		"cert-manager.io/v1/Certificate traefik/int-wildcard":      true,
+		"cert-manager.io/v1beta1/Certificate traefik/int-wildcard": true, // the version moved
+		"other.example.com/v1/Certificate traefik/int-wildcard":    false,
+		"cert-manager.io/v1/Issuer traefik/int-wildcard":           false,
+		"cert-manager.io/v1/Certificate web/int-wildcard":          false,
+		"cert-manager.io/v1/Certificate int-wildcard":              false,
+		"": false,
+	} {
+		if got := target.mirroredBy(unit(resource)); got != want {
+			t.Errorf("mirroredBy(%q) = %v, want %v", resource, got, want)
+		}
+	}
+	core := observeTarget{APIVersion: "v1", Kind: "Service", Name: "api"}
+	if !core.mirroredBy(unit("v1/Service api")) || core.mirroredBy(unit("example.com/v1/Service api")) {
+		t.Error("a core kind is not told from one of the same name in a group")
+	}
+}
+
+// When the short slug and the one with the group are both another resource's,
+// nothing is written: neither Unit is this resource's to overwrite.
+func TestObserveBothSlugsTaken(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.setFile(t, observeUnitData)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	other := map[string]string{observedResourceAnnotation: "other.example.com/v1/XCluster team-a"}
+	hub.put("observed", "xcluster.team-a", "other: data\n", other)
+	hub.put("observed", "xcluster.platform.example.com.team-a", "another: data\n", other)
+	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
+	o.refresh(context.Background())
+	defer o.stopAll()
+	var key string
+	for key = range o.targets {
+	}
+	waitFor(t, "the object", func() bool {
+		return len(o.watches[key].informer.GetStore().List()) == 1
+	})
+
+	if err := o.report(context.Background(), key); err == nil {
+		t.Error("report wrote, or said nothing, with both units taken")
+	}
+	if hub.writeCount() != 0 {
+		t.Errorf("%d writes over other resources' units", hub.writeCount())
+	}
+}
+
+// A file that names another Space writes every observed resource there at
+// once, not as each next changes.
+func TestObserveSpaceChange(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	elsewhere := hub.space("elsewhere")
+	hub.setFile(t, observeUnitData)
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	o, _ := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "True"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go o.runWorker(ctx)
+	defer o.queue.ShutDown()
+	o.refresh(ctx)
+	waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
+
+	if err := os.WriteFile(hub.file, []byte("space: elsewhere\n"+observeUnitData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o.refresh(ctx)
+	waitFor(t, "the write to the new space", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		for _, unit := range hub.units {
+			if unit.SpaceID == elsewhere && unit.Slug == "xcluster.team-a" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 func TestPickObserved(t *testing.T) {
 	unitID := uuid.New()
 	target := observeTarget{Kind: "XCluster", Name: "team-a", UnitID: unitID}

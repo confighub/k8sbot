@@ -26,6 +26,9 @@ env:
 
 jobs:
   build:
+    # A labelling builds only when the label is preview-image: any other label
+    # would rebuild, and on a pull request that has preview-image, push again.
+    if: github.event.action != 'labeled' || github.event.label.name == 'preview-image'
     # GitHub-hosted amd64 runner. The Go binary is cross-compiled natively on it
     # for both targets (see Dockerfile); QEMU is only registered so buildx can
     # assemble the arm64 image layers, never to run an emulated compile.

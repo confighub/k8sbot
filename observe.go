@@ -130,6 +130,26 @@ func (t observeTarget) observedResource() string {
 
 const observedResourceAnnotation = "confighub.com/observed-resource"
 
+// mirroredBy reports whether an observed Unit is the target's: its annotation
+// names the same resource. The version is not compared, so a resource whose
+// apiVersion moves from v1beta1 to v1 keeps its Unit, and the Links and
+// filters that read it. A Unit with no such annotation is not k8sbot's.
+func (t observeTarget) mirroredBy(unit *goclientnew.Unit) bool {
+	typeAndKind, name, found := strings.Cut(unit.Annotations[observedResourceAnnotation], " ")
+	if !found {
+		return false
+	}
+	wantName := t.Name
+	if t.Namespace != "" {
+		wantName = t.Namespace + "/" + t.Name
+	}
+	i := strings.LastIndex(typeAndKind, "/")
+	if i < 0 || name != wantName || typeAndKind[i+1:] != t.Kind {
+		return false
+	}
+	return schema.FromAPIVersionAndKind(typeAndKind[:i], t.Kind).Group == schema.FromAPIVersionAndKind(t.APIVersion, t.Kind).Group
+}
+
 // observeHub is what the observer asks of ConfigHub. hubObserver is the real
 // one.
 type observeHub interface {
@@ -296,8 +316,10 @@ func (o *observer) Run(ctx context.Context) error {
 // cannot be read or ConfigHub cannot be asked, the watches stay as they are.
 func (o *observer) refresh(ctx context.Context) {
 	targets, space, err := o.plan(ctx)
+	moved := false
 	if err == nil {
 		o.mu.Lock()
+		moved = o.space != "" && o.space != space
 		o.space = space
 		o.mu.Unlock()
 	}
@@ -308,6 +330,15 @@ func (o *observer) refresh(ctx context.Context) {
 		return
 	}
 	o.reconcile(ctx, targets)
+	if moved {
+		// The file names another Space, which holds none of the observed Units
+		// yet: write them all there now, not as each object next changes.
+		o.mu.Lock()
+		for key := range o.watches {
+			o.queue.Add(key)
+		}
+		o.mu.Unlock()
+	}
 }
 
 func (o *observer) watchCount() int {
@@ -631,12 +662,18 @@ func (o *observer) report(ctx context.Context, key string) error {
 		if err != nil {
 			return fmt.Errorf("find the observed unit %s/%s: %w", o.observedSpace, slug, err)
 		}
-		if unit != nil && unit.Annotations[observedResourceAnnotation] != target.observedResource() {
+		if unit != nil && !target.mirroredBy(unit) {
 			// The slug is taken by another resource: a kind of the same name in
 			// another API group. This one's Unit carries its group.
 			slug = target.observedSlug(true)
 			if unit, err = o.hub.findUnit(ctx, spaceID, slug); err != nil {
 				return fmt.Errorf("find the observed unit %s/%s: %w", o.observedSpace, slug, err)
+			}
+			// That one taken too, by yet another resource, leaves no Unit to
+			// write this one to: writing would put it over the other's.
+			if unit != nil && !target.mirroredBy(unit) {
+				return fmt.Errorf("%s is not written: the units %s and %s in %s both mirror other resources",
+					target, target.observedSlug(false), slug, o.observedSpace)
 			}
 		}
 		if unit == nil {
