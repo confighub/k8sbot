@@ -24,7 +24,7 @@ One more component is optional, beside the controller:
 |---|---|
 | `observe` | The observe file, as the `k8sbot-observe` ConfigMap mounted at `/etc/k8sbot`, `OBSERVE_CONFIG_FILE`, and the `k8sbot-observe` ClusterRole and ClusterRoleBinding, which grant nothing until a rule is added. Uploaded to ConfigHub the file is an AppConfig/YAML Unit; edit it, add each type it lists to the ClusterRole Unit, and publish. As shipped nothing is observed. See [docs/observing.md](../../docs/observing.md) |
 
-Select it beside the controller, at a new install or by running `setup` again for an install that exists: `--select argocd --select observe`. `cub cluster up`, `attach` and `k8sbot-install` do not select it.
+Select it beside the controller, at a new install or by installing into the Space of one that exists again: `cub package install k8sbot:<version> --space <space> --select argocd --select observe`. `cub cluster up`, `attach` and `k8sbot-install` do not select it.
 
 A render fails validation if:
 - the image is `:latest` or untagged

@@ -52,24 +52,19 @@ Four things are needed: the observe file mounted into k8sbot, a Space to write t
 A new install, for Argo CD:
 
 ```sh
-installer setup --pull oci://ghcr.io/confighub/packages/k8sbot:<version> \
-  --work-dir k8sbot-my-cluster --namespace k8sbot \
+cub package install k8sbot:<version> --space k8sbot-my-cluster --namespace k8sbot \
   --select argocd --select observe \
   --input channel=my-cluster/k8sbot \
   --input target=my-cluster/target
-installer upload --work-dir k8sbot-my-cluster --space k8sbot-my-cluster
 ```
 
 For Flux or Sveltos, `--select flux --select observe` or `--select sveltos --select observe`.
 
-An install that exists, including the base `cub cluster attach` made (`k8sbot-base`): run `setup` again for its Space with the component added, and upload. `setup` recovers the install's earlier answers from the Space.
+An install that exists, including the base `cub cluster attach` made (`k8sbot-base`): install into its Space again with the component added. The install's earlier answers are read back from the Space, so only the selection changes.
 
 ```sh
-installer setup --pull oci://ghcr.io/confighub/packages/k8sbot:<version> \
-  --work-dir k8sbot-base --space k8sbot-base --namespace k8sbot \
+cub package install k8sbot:<version> --space k8sbot-base \
   --select argocd --select observe
-installer plan --work-dir k8sbot-base --space k8sbot-base    # what the upload would change
-installer upload --work-dir k8sbot-base --space k8sbot-base
 ```
 
 Where the install is a base that each cluster's variant was cloned from, the new Units reach a cluster when its variant is promoted from the base, as a new k8sbot release does.
