@@ -199,7 +199,8 @@ type observer struct {
 
 // observeWatch is one running watch.
 type observeWatch struct {
-	informer cache.SharedIndexInformer
+	// informer is the watch's informer; only its store is read.
+	informer interface{ GetStore() cache.Store }
 	stop     context.CancelFunc
 }
 
@@ -514,6 +515,12 @@ func (o *observer) startWatch(ctx context.Context, key string, target observeTar
 		}
 		return nil, fmt.Errorf("the cluster does not serve %s %s: %w", target.APIVersion, target.Kind, err)
 	}
+	// Whatever let a rule for Secrets get this far, none is ever watched: the
+	// resource is judged by what the cluster maps the type to, not by the
+	// rule's spelling.
+	if mapping.Resource.Group == "" && mapping.Resource.Resource == "secrets" {
+		return nil, errors.New("Secrets are never observed")
+	}
 	namespace := metav1.NamespaceAll
 	if mapping.Scope.Name() == meta.RESTScopeNameNamespace {
 		namespace = target.Namespace
@@ -589,6 +596,10 @@ func (o *observer) report(ctx context.Context, key string) error {
 	}
 	object := pickObserved(watch.informer.GetStore().List(), target)
 	if object == nil {
+		return nil
+	}
+	// The last of three refusals: a Secret that reached a watch is not written.
+	if isSecretType(object.GetAPIVersion(), object.GetKind()) {
 		return nil
 	}
 

@@ -213,12 +213,14 @@ observe:
 	}
 
 	for name, data := range map[string]string{
-		"no kind":              "observe:\n  - apiVersion: v1\n    paths: [status]\n",
-		"no paths":             "observe:\n  - apiVersion: v1\n    kind: Pod\n",
-		"empty path":           "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: ['.']\n",
-		"a Secret":             "observe:\n  - apiVersion: v1\n    kind: Secret\n    paths: [data]\n",
-		"two rules for a type": "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: [status]\n  - apiVersion: v1\n    kind: Pod\n    paths: [spec]\n",
-		"unknown field":        "observe:\n  - apiVersion: v1\n    kind: Pod\n    path: [status]\n",
+		"no kind":                   "observe:\n  - apiVersion: v1\n    paths: [status]\n",
+		"no paths":                  "observe:\n  - apiVersion: v1\n    kind: Pod\n",
+		"empty path":                "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: ['.']\n",
+		"a Secret":                  "observe:\n  - apiVersion: v1\n    kind: Secret\n    paths: [data]\n",
+		"a Secret, spelled loosely": "observe:\n  - apiVersion: v1\n    kind: secret\n    paths: [metadata.annotations]\n",
+		"a Secret at a version":     "observe:\n  - apiVersion: v1beta1\n    kind: Secret\n    paths: [data]\n",
+		"two rules for a type":      "observe:\n  - apiVersion: v1\n    kind: Pod\n    paths: [status]\n  - apiVersion: v1\n    kind: Pod\n    paths: [spec]\n",
+		"unknown field":             "observe:\n  - apiVersion: v1\n    kind: Pod\n    path: [status]\n",
 	} {
 		if _, err := parseObserveSpec([]byte(data)); err == nil {
 			t.Errorf("%s: accepted", name)

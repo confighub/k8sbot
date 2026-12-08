@@ -93,8 +93,10 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 			return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): paths is empty; name the fields to copy", i, rule.APIVersion, rule.Kind)
 		}
 		// A Secret's content is never copied into a Unit, whatever is asked.
-		if rule.APIVersion == "v1" && rule.Kind == "Secret" {
-			return observeSpec{}, fmt.Errorf("observe[%d]: Secrets are not observed", i)
+		// The rule is refused here, where its author hears of it; startWatch
+		// and report refuse again, by what the cluster says the type is.
+		if isSecretType(rule.APIVersion, rule.Kind) {
+			return observeSpec{}, fmt.Errorf("observe[%d]: Secrets are never observed", i)
 		}
 		for _, path := range rule.Paths {
 			if cleanPath(path) == "" {
@@ -103,6 +105,12 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 		}
 	}
 	return spec, nil
+}
+
+// isSecretType reports whether a type is the Kubernetes Secret, however the
+// rule spells it: the core group at any version, the kind in any case.
+func isSecretType(apiVersion, kind string) bool {
+	return !strings.Contains(apiVersion, "/") && strings.EqualFold(strings.TrimSpace(kind), "Secret")
 }
 
 // cleanPath trims a path and the leading dot it may be written with, as in

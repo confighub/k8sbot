@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/tools/cache"
 )
 
 var (
@@ -500,6 +501,56 @@ func TestObserveReconcile(t *testing.T) {
 		t.Errorf("%d watches after the rules were emptied, want 0", o.watchCount())
 	}
 }
+
+// A Secret is never watched or written, even when a target for one gets past
+// the reading of the rules.
+func TestObserveNeverSecrets(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.setFile(t, "")
+	secretGVK := schema.GroupVersionKind{Version: "v1", Kind: "Secret"}
+	secretGVR := schema.GroupVersionResource{Version: "v1", Resource: "secrets"}
+	live := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1", "kind": "Secret",
+		"metadata": map[string]any{"name": "credentials", "namespace": "app"},
+		"data":     map[string]any{"password": "c2VjcmV0"},
+	}}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{secretGVR: "SecretList"}, live)
+	mapper := meta.NewDefaultRESTMapper(nil)
+	mapper.AddSpecific(secretGVK, secretGVR, secretGVR.GroupVersion().WithResource("secret"), meta.RESTScopeNamespace)
+	o := buildObserver(hub, dyn, mapper, hub.file)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	defer o.stopAll()
+
+	target := observeTarget{APIVersion: "v1", Kind: "Secret", Namespace: "app", Name: "credentials",
+		Paths: []string{"data"}, SpaceSlug: "dev", UnitSlug: "credentials", UnitID: uuid.New()}
+	o.reconcile(ctx, []observeTarget{target})
+	if o.watchCount() != 0 {
+		t.Fatalf("%d watches of a Secret, want none", o.watchCount())
+	}
+
+	// And one that reached a watch all the same is not written.
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	_ = store.Add(live)
+	o.mu.Lock()
+	o.space = "observed"
+	o.targets[target.key()] = target
+	o.watches[target.key()] = &observeWatch{informer: storeOnly{store}, stop: func() {}}
+	o.mu.Unlock()
+	if err := o.report(ctx, target.key()); err != nil {
+		t.Fatal(err)
+	}
+	if hub.writeCount() != 0 || len(hub.units) != 0 {
+		t.Errorf("a Secret was written: %d writes, %d units", hub.writeCount(), len(hub.units))
+	}
+}
+
+// storeOnly is a watch's informer reduced to its store.
+type storeOnly struct{ store cache.Store }
+
+func (s storeOnly) GetStore() cache.Store { return s.store }
 
 func TestPickObserved(t *testing.T) {
 	unitID := uuid.New()
