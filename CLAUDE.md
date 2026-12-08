@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-k8sbot is a ConfigHub bot (Go, single binary, `package main` at the repo root). It claims a ConfigHub Channel as a service account, and on each `release.published` event forces the GitOps controller to sync immediately. It also watches the controller's resources and writes each Release's `LiveStatus` back to ConfigHub, and (when `CONFIGHUB_TARGET` is set) stores cluster facts on the Target at startup. Three controllers are supported, chosen by `GITOPS_CONTROLLER`: `argocd` (default), `sveltos`, `flux`. README.md is the authoritative behavioral spec — keep it in sync with code changes.
+k8sbot is a ConfigHub bot (Go, single binary, `package main` at the repo root). It claims a ConfigHub Channel as a service account, and on each `release.published` event forces the GitOps controller to sync immediately. It also watches the controller's resources and writes each Release's `LiveStatus` back to ConfigHub, and (when `CONFIGHUB_TARGET` is set) stores cluster facts on the Target at startup. Three controllers are supported, chosen by `GITOPS_CONTROLLER`: `argocd` (default), `sveltos`, `flux`. README.md is the authoritative behavioral spec — keep it in sync with code changes. Observing is specified in `docs/observing.md`, which the README outlines: a change to the observer updates both.
 
 ## Commands
 

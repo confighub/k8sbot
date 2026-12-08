@@ -65,9 +65,9 @@ Collecting needs Kubernetes discovery and `list` on CustomResourceDefinitions, S
 
 ### Observing resources
 
-k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports is readable in ConfigHub: by `cub`, by a filter such as `--where-data`, and by a Link that feeds a field into other configuration. It is off until `OBSERVE_CONFIG_FILE` names an observe file, and it needs `CONFIGHUB_TARGET`.
+k8sbot can copy fields of live resources, typically `.status`, into ConfigHub Units, so that what a controller reports (the ARN of what it provisioned, a certificate's expiry, a load balancer's address) is readable in ConfigHub: by `cub`, by a filter, and by a Link that feeds a field into other configuration. It is off unless `OBSERVE_CONFIG_FILE` names an observe file. [docs/observing.md](docs/observing.md) is the full description; this is the outline.
 
-The observe file is part of k8sbot's own configuration. It names the Space to write to, and lists resource types with the fields to copy from each:
+The observe file is part of k8sbot's own configuration. It names the Space to write to and has one rule per resource type: the fields to copy, in ConfigHub's path syntax, and optional filters.
 
 ```yaml
 space: my-cluster-observed
@@ -76,13 +76,7 @@ observe:
     kind: Certificate
     paths:
       - status.notAfter
-      - status.conditions
-  - apiVersion: platform.example.com/v1alpha1
-    kind: XCluster
-    paths:
-      - status.atProvider
-      - status.conditions
-    where: Labels.Tier = 'edge'
+      - status.conditions.?type=Ready
   - apiVersion: v1
     kind: Service
     paths:
@@ -90,55 +84,20 @@ observe:
     whereData: spec.type = 'LoadBalancer'
 ```
 
-Which resources are observed follows from the configuration in ConfigHub. A rule covers every resource of its type in the Units released to k8sbot's Target, narrowed by two optional filters, both in ConfigHub's own filter language, the one `cub unit list` takes, and evaluated by ConfigHub:
+Which resources are observed follows from the configuration in ConfigHub: a rule covers the resources of its type that the Units released to k8sbot's Target declare, narrowed by `where`, a filter on Units, and `whereData`, a filter on what they hold. k8sbot watches each by name on the cluster it runs in, and writes the selected fields to that resource's own Unit in the observed Space, named `<kind>.<namespace>.<name>`, when they change. Secrets are never observed.
 
-- `where` filters on the Unit, as `--where` does: by a label, by the presence of an annotation (`Annotations ? 'example.com/observe'`), or by Space (`Space.Slug LIKE 'prod-%'`).
-- `whereData` filters on what the Unit holds, as `--where-data` does: the Units with a resource of the rule's type that matches (`spec.type = 'LoadBalancer'`). Every resource of the type in such a Unit is observed.
+The installer package's `observe` component adds the file as an AppConfig/YAML Unit, `k8sbot-observe`, rendered into a ConfigMap that k8sbot mounts, and a `k8sbot-observe` ClusterRole for the access the rules need. It is optional, and `cub cluster up`, `attach` and `k8sbot-install` do not select it. Select it with the installer:
 
-A filter is clauses joined by `AND`, without parentheses. There is one rule per type. A file with no `space` or no rule observes nothing.
+```sh
+installer setup --pull oci://ghcr.io/confighub/packages/k8sbot:<version> \
+  --work-dir k8sbot-my-cluster --namespace k8sbot \
+  --select argocd --select observe \
+  --input channel=my-cluster/k8sbot \
+  --input target=my-cluster/target
+installer upload --work-dir k8sbot-my-cluster --space k8sbot-my-cluster
+```
 
-`paths` are in ConfigHub's path syntax, the one functions and Links use: dotted keys, `?key=value` to pick a list element by one of its fields (`status.loadBalancer.ingress.?ipMode=VIP.ip`, `status.conditions.?type=Ready`), and `*` for every element or key.
-
-The installer package's `observe` component adds the file as the `k8sbot-observe` ConfigMap, mounted at `/etc/k8sbot`, and a `k8sbot-observe` ClusterRole for the types it lists. Uploaded to ConfigHub, the file is an AppConfig/YAML Unit of k8sbot's Space, rendered into the ConfigMap: edit the Unit, add the type to the ClusterRole Unit, and publish them together. With the plain manifests, create the ConfigMap and mount it as a directory, not as a `subPath`, which is never refreshed.
-
-k8sbot reads the file and asks ConfigHub which Units its rules cover every minute and after every event it receives, and keeps one watch per observed resource, by name, on the cluster it runs in. It watches no type the file does not list and no object no Unit declares, and at most 500 resources; the rest are named in its log. A file it cannot read or understand leaves the watches as they are, with a warning. A namespaced resource declared without a namespace is watched by name in every namespace. A live object stamped (`confighub.com/origin`) as coming from another Unit is not taken for the Unit's.
-
-Each observed resource is written to its own Unit in the observed Space, named `<kind>.<namespace>.<name>` in lower case (`certificate.traefik.int-wildcard`; `nodepool.general` for a cluster-scoped resource), as AppConfig/YAML: `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`, and the value at each path, where the resource has it, at the place it has in the resource. Of a list a path reaches into, only the elements it selects are kept, as a list, and an element picked by `?key=value` keeps that key, so the path that selected a value on the cluster selects it in the observed Unit too, for a Link to read. Two things are changed in lists of conditions, so that a Revision of an observed Unit means a selected field changed:
-
-- `lastTransitionTime`, `lastHeartbeatTime`, `lastUpdateTime`, `lastProbeTime` and `observedGeneration` are left out of every condition.
-- The list is ordered by condition type, whatever order the controller wrote it in.
-
-k8sbot writes only when the result differs from what the Unit holds, at most every 30 seconds per resource, after the object has been quiet for 5 seconds. A restart writes nothing for an object that has not changed. The name is the resource's on its cluster, so an observed Space holds one cluster's resources. Which Unit declares the resource is in the observed Unit's labels, `ObservedSpace` and `ObservedUnit`, beside `ObservedBy`, `ObservedKind` and `ObservedNamespace`, and its annotations name the Space, the Unit and the resource exactly. A kind that another API group has too gets its group after the kind (`cluster.cluster.x-k8s.io.default.prod`) when the shorter name is taken. It is left as it is when its resource is deleted or stops being observed.
-
-Secrets are never observed, whatever the file says: a rule for them is refused when the file is read, a watch of them is refused by what the cluster maps the type to, and a Secret is not written to a Unit. The `k8sbot-observe` ClusterRole should never grant them either; without that grant k8sbot cannot read one at all.
-
-It needs:
-
-- In ConfigHub: View, ViewChildren, CreateChildren and EditChildren on the observed Space, which `cub cluster up` does not grant. The Units to observe it reads with the grants it already has on the Target. Keeping the observed Units in a Space of their own means k8sbot needs no write access beside the configuration.
-
-  ```sh
-  cub space create my-cluster-observed
-  cub space update --patch my-cluster-observed \
-    --permission View:serviceaccount:k8sbot-my-cluster \
-    --permission ViewChildren:serviceaccount:k8sbot-my-cluster \
-    --permission CreateChildren:serviceaccount:k8sbot-my-cluster \
-    --permission EditChildren:serviceaccount:k8sbot-my-cluster
-  ```
-
-- On the cluster: `get`, `list` and `watch` on each resource type the file lists, for k8sbot's ServiceAccount, cluster-wide unless every observed resource of the type is declared with its namespace. The package's `k8sbot-observe` ClusterRole is where they go; it ships with no rule. Without the grant k8sbot logs once that the watch failed and copies nothing for that resource.
-
-  ```yaml
-  apiVersion: rbac.authorization.k8s.io/v1
-  kind: ClusterRole
-  metadata:
-    name: k8sbot-observe
-  rules:
-    - apiGroups: ["cert-manager.io"]
-      resources: ["certificates"]
-      verbs: ["get", "list", "watch"]
-  ```
-
-The resources must be on the cluster k8sbot runs in. Under Argo CD hub and spoke, or Sveltos, a resource delivered to another cluster is not observed. Like live-status reporting, observing is best-effort: a failure is logged and tried again, and never stops syncing.
+For an install that exists, run `setup` again for its Space (`--space`) with `--select <controller> --select observe`, and upload. As shipped the file names no Space and no rule, and the ClusterRole grants nothing, so nothing is observed until both are edited. Beyond the component, k8sbot needs a Space to write to, with View, ViewChildren, CreateChildren and EditChildren for its service account, and `CONFIGHUB_TARGET`. [Turning it on](docs/observing.md#turning-it-on) has each step.
 
 ### Metrics
 
