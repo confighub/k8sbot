@@ -294,14 +294,18 @@ func TestParseObserveSpecTolerance(t *testing.T) {
 	if got := spec.Observe[0]; got.tolerance != 0.05 || got.maxAge != time.Hour {
 		t.Errorf("defaults: tolerance %v, maxAge %v; want 0.05 and 1h", got.tolerance, got.maxAge)
 	}
-	spec, err = parseObserveSpec([]byte(rule + "    tolerance: 0\n    maxAge: 10m\n"))
+	if got := spec.Observe[0].minInterval; got != 0 {
+		t.Errorf("minInterval %v unset, want 0, which the observer's default fills", got)
+	}
+	spec, err = parseObserveSpec([]byte(rule + "    tolerance: 0\n    maxAge: 10m\n    minInterval: 1h\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := spec.Observe[0]; got.tolerance != 0 || got.maxAge != 10*time.Minute {
-		t.Errorf("set: tolerance %v, maxAge %v; want 0 and 10m", got.tolerance, got.maxAge)
+	if got := spec.Observe[0]; got.tolerance != 0 || got.maxAge != 10*time.Minute || got.minInterval != time.Hour {
+		t.Errorf("set: tolerance %v, maxAge %v, minInterval %v; want 0, 10m and 1h", got.tolerance, got.maxAge, got.minInterval)
 	}
-	for _, bad := range []string{"    tolerance: 100\n", "    tolerance: -1\n", "    maxAge: soon\n", "    maxAge: 0s\n"} {
+	for _, bad := range []string{"    tolerance: 100\n", "    tolerance: -1\n", "    maxAge: soon\n", "    maxAge: 0s\n",
+		"    minInterval: hourly\n", "    minInterval: -1m\n"} {
 		if _, err := parseObserveSpec([]byte(rule + bad)); err == nil {
 			t.Errorf("%q was accepted", strings.TrimSpace(bad))
 		}

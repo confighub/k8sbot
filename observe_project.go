@@ -59,11 +59,18 @@ type observeRule struct {
 	// MaxAge is the longest a change within the tolerance waits to be written,
 	// as a Go duration such as 30m. Unset, it is an hour.
 	MaxAge string `json:"maxAge,omitempty"`
+	// MinInterval is the least time between two writes of one resource's
+	// observed Unit, as a Go duration such as 1h: what changes meanwhile is
+	// written, as it then is, when the interval is up. For status read now and
+	// then rather than watched, such as a VerticalPodAutoscaler's
+	// recommendation. Unset, it is 30s.
+	MinInterval string `json:"minInterval,omitempty"`
 
 	// tolerance and maxAge are Tolerance, as a fraction, and MaxAge, with their
-	// defaults applied.
-	tolerance float64
-	maxAge    time.Duration
+	// defaults applied. minInterval is MinInterval, 0 when unset.
+	tolerance   float64
+	maxAge      time.Duration
+	minInterval time.Duration
 }
 
 const (
@@ -144,6 +151,13 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 				return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): maxAge %q is not a positive duration such as 30m", i, rule.APIVersion, rule.Kind, rule.MaxAge)
 			}
 			spec.Observe[i].maxAge = maxAge
+		}
+		if rule.MinInterval != "" {
+			minInterval, err := time.ParseDuration(rule.MinInterval)
+			if err != nil || minInterval <= 0 {
+				return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): minInterval %q is not a positive duration such as 1h", i, rule.APIVersion, rule.Kind, rule.MinInterval)
+			}
+			spec.Observe[i].minInterval = minInterval
 		}
 	}
 	return spec, nil

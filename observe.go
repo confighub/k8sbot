@@ -53,7 +53,8 @@ const (
 	// reconciles into one read of the object.
 	observeSettle = 5 * time.Second
 	// observeMinInterval is the least time between two writes of one observed
-	// Unit, so a field that flaps makes a Revision at most this often.
+	// Unit, so a field that flaps makes a Revision at most this often, unless
+	// the rule sets its own minInterval.
 	observeMinInterval = 30 * time.Second
 	// observeResync bounds how long a missed watch event can leave an observed
 	// Unit stale.
@@ -73,8 +74,10 @@ type observeTarget struct {
 	Paths            []string
 	// Tolerance and MaxAge are the rule's: how far a quantity may move before it
 	// is written, as a fraction, and how long such a change may wait.
-	Tolerance float64
-	MaxAge    time.Duration
+	// MinInterval is the least time between two writes.
+	Tolerance   float64
+	MaxAge      time.Duration
+	MinInterval time.Duration
 
 	SpaceID, UnitID     uuid.UUID
 	SpaceSlug, UnitSlug string
@@ -401,6 +404,10 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, string, error) {
 
 	var targets []observeTarget
 	for _, rule := range spec.Observe {
+		minInterval := rule.minInterval
+		if minInterval == 0 {
+			minInterval = o.minInterval
+		}
 		units, err := o.hub.ruleUnits(ctx, targetID, rule)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -434,7 +441,7 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, string, error) {
 					APIVersion: resource.APIVersion, Kind: resource.Kind,
 					Namespace: resource.Namespace, Name: resource.Name,
 					Paths:     rule.Paths,
-					Tolerance: rule.tolerance, MaxAge: rule.maxAge,
+					Tolerance: rule.tolerance, MaxAge: rule.maxAge, MinInterval: minInterval,
 					SpaceID: unit.SpaceID, UnitID: unit.UnitID,
 					SpaceSlug: unit.SpaceSlug, UnitSlug: unit.Slug,
 				})
@@ -657,7 +664,7 @@ func (o *observer) report(ctx context.Context, key string) error {
 		return fmt.Errorf("decode %s: %w", target, err)
 	}
 	if !last.at.IsZero() {
-		if wait := o.minInterval - time.Since(last.at); wait > 0 {
+		if wait := target.MinInterval - time.Since(last.at); wait > 0 {
 			o.queue.AddAfter(key, wait)
 			return nil
 		}

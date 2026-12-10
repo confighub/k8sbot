@@ -21,6 +21,8 @@ space: ""
 # ConfigHub's path syntax: ?key=value picks a list element by one of its fields.
 # A quantity (442m, 250Mi) that moves less than tolerance percent (5 by default)
 # is written only after maxAge (1h by default), unless something else changes.
+# minInterval (30s by default) is the least time between two writes of one
+# resource, whatever changed: 1h suits status read now and then.
 observe: []
 #  - apiVersion: cert-manager.io/v1
 #    kind: Certificate

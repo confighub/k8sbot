@@ -712,3 +712,35 @@ func TestObserveTolerance(t *testing.T) {
 		t.Errorf("%d writes, want 3: at first sight, the 20%% change, and the held one", got)
 	}
 }
+
+// A rule's minInterval spaces its writes: a change within it, of any kind, is
+// written when the interval is up, as the object then is.
+func TestObserveMinInterval(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.setFile(t, observeUnitData+"    minInterval: 500ms\n")
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	o, dyn := newTestObserver(t, hub, liveXCluster("team-a", cluster.UnitID, "False"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go o.runWorker(ctx)
+	defer o.queue.ShutDown()
+	o.refresh(ctx)
+	waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
+
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, liveXCluster("team-a", cluster.UnitID, "True"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := hub.writeCount(); got != 1 {
+		t.Fatalf("%d writes within minInterval, want the change held", got)
+	}
+	waitFor(t, "the held change, after minInterval", func() bool {
+		_, data := hub.observed("xcluster.team-a")
+		return strings.Contains(data, `status: "True"`)
+	})
+	if got := hub.writeCount(); got != 2 {
+		t.Errorf("%d writes, want 2", got)
+	}
+}
