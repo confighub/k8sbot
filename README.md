@@ -84,7 +84,7 @@ observe:
     whereData: spec.type = 'LoadBalancer'
 ```
 
-Which resources are observed follows from the configuration in ConfigHub: a rule covers the resources of its type that the Units released to k8sbot's Target declare, narrowed by `where`, a filter on Units, and `whereData`, a filter on what they hold. k8sbot watches each by name on the cluster it runs in, and writes the selected fields to that resource's own Unit in the observed Space, named `<kind>.<namespace>.<name>`, when they change. Secrets are never observed.
+Which resources are observed follows from the configuration in ConfigHub: a rule covers the resources of its type that the Units released to k8sbot's Target declare, narrowed by `where`, a filter on Units, and `whereData`, a filter on what they hold. k8sbot watches each by name on the cluster it runs in, and writes the selected fields to that resource's own Unit in the observed Space, named `<kind>.<namespace>.<name>`, when they change. A quantity that moves less than the rule's `tolerance` (5% by default) waits for its `maxAge` (an hour), so status a controller recomputes every minute does not make a Revision every minute. Secrets are never observed.
 
 The installer package's `observe` component adds the file as an AppConfig/YAML Unit, `k8sbot-observe`, rendered into a ConfigMap that k8sbot mounts, and a `k8sbot-observe` ClusterRole for the access the rules need. It is optional, and `cub cluster up`, `attach` and `k8sbot-install` do not select it. Select it when installing the package:
 

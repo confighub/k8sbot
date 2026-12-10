@@ -19,6 +19,8 @@ space: ""
 # Unit released to k8sbot's Target declares. where, a ConfigHub filter on
 # Units, and whereData, one on what they hold, narrow it. paths are in
 # ConfigHub's path syntax: ?key=value picks a list element by one of its fields.
+# A quantity (442m, 250Mi) that moves less than tolerance percent (5 by default)
+# is written only after maxAge (1h by default), unless something else changes.
 observe: []
 #  - apiVersion: cert-manager.io/v1
 #    kind: Certificate

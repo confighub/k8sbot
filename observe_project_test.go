@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/yaml"
 )
@@ -250,5 +251,59 @@ func TestWithObservedSchema(t *testing.T) {
 	}
 	if _, ok := withObservedSchema(map[string]any{"kind": "Node"})["configHub"]; ok {
 		t.Error("an object with no apiVersion or name was given a configHub section")
+	}
+}
+
+func TestWithinTolerance(t *testing.T) {
+	recommendation := func(lower, upper, cpu string) any {
+		return map[string]any{"target": map[string]any{"memory": "1939879381", "cpu": "247m"},
+			"lowerBound": map[string]any{"memory": lower}, "upperBound": map[string]any{"memory": upper, "cpu": cpu},
+			"conditions": []any{map[string]any{"type": "RecommendationProvided", "status": "True"}}, "replicas": float64(2)}
+	}
+	written := recommendation("977035968", "3164591871", "442m")
+	for _, tc := range []struct {
+		name      string
+		observed  any
+		tolerance float64
+		want      bool
+	}{
+		{"bounds drift a little", recommendation("977036392", "3164171408", "441m"), 0.05, true},
+		{"the same quantity, written another way", recommendation("977035968", "3164591871", "0.442"), 0, true},
+		{"an upper bound 10% lower", recommendation("977035968", "2848132683", "442m"), 0.05, false},
+		{"any drift, with no tolerance", recommendation("977036392", "3164591871", "442m"), 0, false},
+		{"a number that is not a quantity", map[string]any{"target": map[string]any{"memory": "1939879381", "cpu": "247m"},
+			"lowerBound": map[string]any{"memory": "977035968"}, "upperBound": map[string]any{"memory": "3164591871", "cpu": "442m"},
+			"conditions": []any{map[string]any{"type": "RecommendationProvided", "status": "True"}}, "replicas": float64(3)}, 0.5, false},
+		{"a condition that changes", map[string]any{"target": map[string]any{"memory": "1939879381", "cpu": "247m"},
+			"lowerBound": map[string]any{"memory": "977035968"}, "upperBound": map[string]any{"memory": "3164591871", "cpu": "442m"},
+			"conditions": []any{map[string]any{"type": "RecommendationProvided", "status": "False"}}, "replicas": float64(2)}, 0.05, false},
+		{"a field that appears", map[string]any{"target": map[string]any{"memory": "1939879381", "cpu": "247m"}}, 0.05, false},
+	} {
+		if got := withinTolerance(written, tc.observed, tc.tolerance); got != tc.want {
+			t.Errorf("%s: withinTolerance = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestParseObserveSpecTolerance(t *testing.T) {
+	rule := "space: observed\nobserve:\n  - apiVersion: autoscaling.k8s.io/v1\n    kind: VerticalPodAutoscaler\n    paths: [status.recommendation]\n"
+	spec, err := parseObserveSpec([]byte(rule))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spec.Observe[0]; got.tolerance != 0.05 || got.maxAge != time.Hour {
+		t.Errorf("defaults: tolerance %v, maxAge %v; want 0.05 and 1h", got.tolerance, got.maxAge)
+	}
+	spec, err = parseObserveSpec([]byte(rule + "    tolerance: 0\n    maxAge: 10m\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := spec.Observe[0]; got.tolerance != 0 || got.maxAge != 10*time.Minute {
+		t.Errorf("set: tolerance %v, maxAge %v; want 0 and 10m", got.tolerance, got.maxAge)
+	}
+	for _, bad := range []string{"    tolerance: 100\n", "    tolerance: -1\n", "    maxAge: soon\n", "    maxAge: 0s\n"} {
+		if _, err := parseObserveSpec([]byte(rule + bad)); err == nil {
+			t.Errorf("%q was accepted", strings.TrimSpace(bad))
+		}
 	}
 }

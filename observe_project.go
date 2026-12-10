@@ -5,9 +5,13 @@ package main
 
 import (
 	"fmt"
+	"k8s.io/apimachinery/pkg/api/resource"
+	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/confighub/sdk/core/configkit/yamlkit"
 	"github.com/confighub/sdk/core/function/api"
@@ -45,7 +49,29 @@ type observeRule struct {
 	// type that a ConfigHub data filter matches, such as
 	// "spec.type = 'LoadBalancer'".
 	WhereData string `json:"whereData,omitempty"`
+	// Tolerance, a percentage, is how far a quantity -- a string such as 442m,
+	// 250Mi or 977035968 -- may move from what was last written before it is
+	// written again. Status that is recomputed continuously, as a
+	// VerticalPodAutoscaler's recommendation bounds are, would otherwise make
+	// a Revision at every small change. Anything else that changes is written
+	// as soon as it changes. Unset, it is 5; 0 writes every change.
+	Tolerance *float64 `json:"tolerance,omitempty"`
+	// MaxAge is the longest a change within the tolerance waits to be written,
+	// as a Go duration such as 30m. Unset, it is an hour.
+	MaxAge string `json:"maxAge,omitempty"`
+
+	// tolerance and maxAge are Tolerance, as a fraction, and MaxAge, with their
+	// defaults applied.
+	tolerance float64
+	maxAge    time.Duration
 }
+
+const (
+	// observeDefaultTolerance and observeDefaultMaxAge are a rule's Tolerance
+	// and MaxAge when it sets none.
+	observeDefaultTolerance = 5.0
+	observeDefaultMaxAge    = time.Hour
+)
 
 // observeSpec is the observe file, which in ConfigHub is an AppConfig/YAML
 // Unit rendered into the ConfigMap k8sbot mounts:
@@ -103,8 +129,76 @@ func parseObserveSpec(data []byte) (observeSpec, error) {
 				return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): empty path", i, rule.APIVersion, rule.Kind)
 			}
 		}
+		tolerance := observeDefaultTolerance
+		if rule.Tolerance != nil {
+			tolerance = *rule.Tolerance
+		}
+		if tolerance < 0 || tolerance >= 100 {
+			return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): tolerance %v is not a percentage from 0 up to 100", i, rule.APIVersion, rule.Kind, tolerance)
+		}
+		spec.Observe[i].tolerance = tolerance / 100
+		spec.Observe[i].maxAge = observeDefaultMaxAge
+		if rule.MaxAge != "" {
+			maxAge, err := time.ParseDuration(rule.MaxAge)
+			if err != nil || maxAge <= 0 {
+				return observeSpec{}, fmt.Errorf("observe[%d] (%s %s): maxAge %q is not a positive duration such as 30m", i, rule.APIVersion, rule.Kind, rule.MaxAge)
+			}
+			spec.Observe[i].maxAge = maxAge
+		}
 	}
 	return spec, nil
+}
+
+// withinTolerance reports whether observed differs from written, both decoded
+// from what is written, only in quantities each within tolerance, a fraction,
+// of its written value. A quantity is a string Kubernetes parses as one; every
+// other value, and the shape of maps and lists, must be the same.
+func withinTolerance(written, observed any, tolerance float64) bool {
+	switch w := written.(type) {
+	case map[string]any:
+		o, ok := observed.(map[string]any)
+		if !ok || len(o) != len(w) {
+			return false
+		}
+		for key, value := range w {
+			other, ok := o[key]
+			if !ok || !withinTolerance(value, other, tolerance) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		o, ok := observed.([]any)
+		if !ok || len(o) != len(w) {
+			return false
+		}
+		for i := range w {
+			if !withinTolerance(w[i], o[i], tolerance) {
+				return false
+			}
+		}
+		return true
+	case string:
+		o, ok := observed.(string)
+		if !ok {
+			return false
+		}
+		if o == w {
+			return true
+		}
+		wq, err := resource.ParseQuantity(w)
+		if err != nil {
+			return false
+		}
+		oq, err := resource.ParseQuantity(o)
+		if err != nil {
+			return false
+		}
+		from, to := wq.AsApproximateFloat64(), oq.AsApproximateFloat64()
+		return math.Abs(to-from) <= tolerance*math.Abs(from)
+	default:
+		return reflect.DeepEqual(written, observed)
+	}
 }
 
 // isSecretType reports whether a type is the Kubernetes Secret, however the

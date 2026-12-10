@@ -157,6 +157,8 @@ observe:
 | `observe[].paths` | The fields to copy. At least one. |
 | `observe[].where` | Optional. Narrows the rule to the Units a filter on Units matches. |
 | `observe[].whereData` | Optional. Narrows the rule to the Units holding a resource of the type that a filter on their data matches. |
+| `observe[].tolerance` | Optional. How far, as a percentage, a quantity may move from what was last written before it is written again. 5 if unset; 0 writes every change. See [When it is written](#when-it-is-written). |
+| `observe[].maxAge` | Optional. The longest a change within the tolerance waits to be written, as a duration such as `30m`. An hour if unset. |
 
 A file k8sbot cannot read or understand changes nothing: it logs a warning and keeps the watches it has. An unknown field is an error, so that a misspelled `where` does not silently widen a rule.
 
@@ -262,7 +264,8 @@ A list counts as conditions when each element is a map with a `type` no other el
 - After the object has been quiet for 5 seconds, so that a controller's burst of updates is one read.
 - Only when the selected fields differ from what the Unit holds. A change to a field no path selects writes nothing.
 - At most every 30 seconds per resource.
-- Not at a restart, for an object that has not changed: k8sbot compares with the Unit first.
+- When only quantities changed, each by less than the rule's `tolerance` (5% unless the rule sets it) from what was last written, not until the rule's `maxAge` (an hour unless set) has passed since that write, or a larger change comes first. A quantity is a string Kubernetes reads as one, such as `442m`, `250Mi` or `977035968`. Status a controller recomputes continuously, as the recommender does a VerticalPodAutoscaler's bounds every minute, would otherwise make a Revision each time it moves at all. Any other change, to a condition, a count or a string, is written as soon as it is seen.
+- Not at a restart, for an object that has not changed, or has changed within the tolerance: k8sbot compares with the Unit first.
 
 So the Revisions of an observed Unit are the history of the selected fields: `cub revision list` shows when a certificate was renewed or an address changed.
 

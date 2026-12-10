@@ -659,3 +659,56 @@ func TestPickObserved(t *testing.T) {
 		t.Error("picked an object of another name")
 	}
 }
+
+// A quantity that moves within the rule's tolerance waits, for a larger move
+// or the rule's maxAge; one that moves further is written at once.
+func TestObserveTolerance(t *testing.T) {
+	hub := newFakeObserveHub()
+	hub.space("observed")
+	hub.setFile(t, observeUnitData+"    tolerance: 5\n    maxAge: 500ms\n")
+	cluster := hub.put("dev", "cluster", clusterUnitData, nil)
+	withMemory := func(memory string) *unstructured.Unstructured {
+		object := liveXCluster("team-a", cluster.UnitID, "True")
+		_ = unstructured.SetNestedField(object.Object, memory, "status", "atProvider", "memory")
+		return object
+	}
+	o, dyn := newTestObserver(t, hub, withMemory("1000Mi"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go o.runWorker(ctx)
+	defer o.queue.ShutDown()
+	o.refresh(ctx)
+	waitFor(t, "the first write", func() bool { return hub.writeCount() == 1 })
+
+	written := func() string {
+		_, data := hub.observed("xcluster.team-a")
+		return data
+	}
+	// 2% more: held.
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, withMemory("1020Mi"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if got := hub.writeCount(); got != 1 {
+		t.Fatalf("%d writes after a 2%% change, want it held", got)
+	}
+	// 20% more than what was written: written at once.
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, withMemory("1200Mi"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the write of a 20% change", func() bool { return strings.Contains(written(), "memory: 1200Mi") })
+	// 1% more: held, then written once maxAge has passed, with nothing else
+	// changing.
+	if _, err := dyn.Resource(xclusterGVR).Update(ctx, withMemory("1212Mi"), metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if strings.Contains(written(), "memory: 1212Mi") {
+		t.Fatal("a 1% change was written before maxAge")
+	}
+	waitFor(t, "the held change, after maxAge", func() bool { return strings.Contains(written(), "memory: 1212Mi") })
+	if got := hub.writeCount(); got != 3 {
+		t.Errorf("%d writes, want 3: at first sight, the 20%% change, and the held one", got)
+	}
+}

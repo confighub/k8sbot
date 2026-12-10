@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	"sigs.k8s.io/yaml"
 )
 
 const (
@@ -70,13 +71,17 @@ type observeTarget struct {
 	APIVersion, Kind string
 	Namespace, Name  string
 	Paths            []string
+	// Tolerance and MaxAge are the rule's: how far a quantity may move before it
+	// is written, as a fraction, and how long such a change may wait.
+	Tolerance float64
+	MaxAge    time.Duration
 
 	SpaceID, UnitID     uuid.UUID
 	SpaceSlug, UnitSlug string
 }
 
 // key identifies the watch a target needs: the declaring Unit and the object.
-// The paths are not part of it, so changing them keeps the watch.
+// The paths and the tolerance are not part of it, so changing them keeps the watch.
 func (t observeTarget) key() string {
 	return strings.Join([]string{t.UnitID.String(), t.APIVersion, t.Kind, t.Namespace, t.Name}, "|")
 }
@@ -237,7 +242,9 @@ type observedWrite struct {
 	unitID    uuid.UUID
 	slug      string
 	signature string
-	at        time.Time
+	// observed is what was written, decoded, for the tolerance to compare with.
+	observed any
+	at       time.Time
 }
 
 // observedResource names one resource in a Unit's data.
@@ -426,7 +433,8 @@ func (o *observer) plan(ctx context.Context) ([]observeTarget, string, error) {
 				targets = append(targets, observeTarget{
 					APIVersion: resource.APIVersion, Kind: resource.Kind,
 					Namespace: resource.Namespace, Name: resource.Name,
-					Paths:   rule.Paths,
+					Paths:     rule.Paths,
+					Tolerance: rule.tolerance, MaxAge: rule.maxAge,
 					SpaceID: unit.SpaceID, UnitID: unit.UnitID,
 					SpaceSlug: unit.SpaceSlug, UnitSlug: unit.Slug,
 				})
@@ -644,9 +652,22 @@ func (o *observer) report(ctx context.Context, key string) error {
 	if last.signature == signature {
 		return nil
 	}
-	if wait := o.minInterval - time.Since(last.at); !last.at.IsZero() && wait > 0 {
-		o.queue.AddAfter(key, wait)
-		return nil
+	var observed any
+	if err := yaml.Unmarshal(data, &observed); err != nil {
+		return fmt.Errorf("decode %s: %w", target, err)
+	}
+	if !last.at.IsZero() {
+		if wait := o.minInterval - time.Since(last.at); wait > 0 {
+			o.queue.AddAfter(key, wait)
+			return nil
+		}
+		// A change within the tolerance waits, for a larger one or for MaxAge,
+		// whichever comes first; the delayed add makes sure the last of them is
+		// written even if the object changes no more.
+		if wait := target.MaxAge - time.Since(last.at); wait > 0 && withinTolerance(last.observed, observed, target.Tolerance) {
+			o.queue.AddAfter(key, wait)
+			return nil
+		}
 	}
 
 	spaceID, err := o.resolveObservedSpace(ctx)
@@ -689,7 +710,15 @@ func (o *observer) report(ctx context.Context, key string) error {
 				return fmt.Errorf("read the observed unit %s/%s: %w", o.observedSpace, slug, err)
 			}
 			if bytes.Equal(existing, data) {
-				o.written[key] = observedWrite{unitID: unit.UnitID, slug: slug, signature: signature}
+				o.written[key] = observedWrite{unitID: unit.UnitID, slug: slug, signature: signature, observed: observed}
+				return nil
+			}
+			// Within the tolerance of what an earlier run wrote, the change
+			// waits as it would have had k8sbot not restarted, from now.
+			var written any
+			if yaml.Unmarshal(existing, &written) == nil && withinTolerance(written, observed, target.Tolerance) {
+				o.written[key] = observedWrite{unitID: unit.UnitID, slug: slug, signature: string(existing), observed: written, at: time.Now()}
+				o.queue.AddAfter(key, target.MaxAge)
 				return nil
 			}
 		}
@@ -702,7 +731,7 @@ func (o *observer) report(ctx context.Context, key string) error {
 		o.written[key] = observedWrite{}
 		return fmt.Errorf("write the observed unit %s/%s: %w", o.observedSpace, slug, err)
 	}
-	o.written[key] = observedWrite{unitID: unitID, slug: slug, signature: signature, at: time.Now()}
+	o.written[key] = observedWrite{unitID: unitID, slug: slug, signature: signature, observed: observed, at: time.Now()}
 	log.Printf("[INFO] k8sbot: observe: wrote %s/%s from %s", o.observedSpace, slug, target)
 	return nil
 }
